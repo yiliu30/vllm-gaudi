@@ -35,3 +35,12 @@ Notes
   32K cap and on Gaudi would take hours.
 - Files: `h200_greedy_n1.json`, `gaudi_greedy_n1.json` (per-problem records: pred, gold,
   usage, wall_s), `aime_eval_http.py` (harness).
+
+Ablation for the two lingering problems (aime2026_11, aime2026_15)
+- `VLLM_HPU_DSV41_SWA_FP8=0` (BF16 SWA KV, 128K cfg): 11 and 15 both hit the 32K cap → same as default.
+- `VLLM_HPU_DSV41_DENSE_FP8=1` (per-row FP8 dense, 128K cfg): 11 and 15 both hit the 32K cap → same.
+- So neither the FP8 SWA KV cache nor the BF16 dense weights explain the Gaudi-vs-H200 trajectory
+  difference; remaining candidates are the routed-expert MXFP4→FP8 conversion and the other
+  kernel-level numerics (attention/softmax, TPC ops). Note aime2026_15 also truncates on H200
+  in the original greedy run (only solved with the repetition penalty).
+- Files: `gaudi_swa0_11_15.json`, `gaudi_densefp8_11_15.json`.
