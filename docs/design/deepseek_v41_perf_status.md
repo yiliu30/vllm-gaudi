@@ -21,8 +21,8 @@ Last updated: 2026-12-27 (production deployment).
 
 | item | value |
 | --- | --- |
-| `--max-model-len` (default served) | **131072** (128K tokens) |
-| `--max-model-len` (512K config, `serve ... --512k`) | **524288** (512K tokens) |
+| `--max-model-len` (production server, sc09dell02) | **524288** (512K tokens; `serve_vllm.sh` defaults `MAX_MODEL_LEN=524288`, `GPU_MEMORY_UTILIZATION=0.7`) |
+| `--max-model-len` (repo script default, 128K config) | **131072** (128K tokens; `serve_deepseek_v41_gaudi3.sh`, `--512k` enables 524288) |
 | prompt chunking | `--max-num-batched-tokens 8192` (chunked prefill, 8K chunks) |
 | prompt bucket file | `(1, [128, 512, 2048, 8192], [0, 8, 62, 244, 576, 1024, 2048, 4096])` blocks |
 | decode bucket file | `(1, 1, [8, 64, 256, 576, 1024, 2048, 4096])` blocks (= up to 524288 tokens) |
@@ -61,6 +61,9 @@ footprint and makes 512K fit (see above: 4856 blocks at util 0.7 = 621K tokens).
 
 - Speed-up vs the TPC-off baseline **31.40 ms/token**: **1.82x** (bench) / **1.87x** (prod 16.8 ms).
 - Speed-up vs the pre-optimization 33.8 ms/token: ~1.96x.
+- FP8 SWA KV (current default, 512K-capable): **17.34 / 17.42** ms/token at 8K / 10K
+  (`bench_decode_full.py`, full 128K buckets) vs 17.31 / 17.28 with BF16 SWA — within noise.
+  The decode gather must stay `torch.index_select` (fp8 advanced indexing is ~2x slower: 35 ms/token).
 
 ## Prefill (reference, single request)
 
@@ -74,7 +77,8 @@ footprint and makes 512K fit (see above: 4856 blocks at util 0.7 = 621K tokens).
 
 | eval | result | note |
 | --- | ---: | --- |
-| GSM8K full 1319 (5-shot, greedy, flexible-extract) | **1230/1319 = 93.25%** | offline harness, final code |
+| GSM8K full 1319 (5-shot, greedy, flexible-extract, BF16 SWA KV) | **1230/1319 = 93.25%** | offline harness, final code |
+| GSM8K full 1319 (FP8 SWA KV, current default) | **1233/1319 = 93.48%** | 22 lost / 25 gained vs BF16 SWA (batch noise); no regression |
 | pre-optimization baseline (same harness) | 1228/1319 = 93.10% | no regression |
 | GSM8K first-256 subsets | 236–243 / 256 | batched eval is noisy: ±4 run-to-run |
 

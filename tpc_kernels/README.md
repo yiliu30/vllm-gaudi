@@ -56,6 +56,7 @@ tpc_kernels/build_tpc.sh                       # default /work/build_tpc
 # start the server with the tuned configuration (builds first if --build is given)
 tpc_kernels/serve_deepseek_v41_gaudi3.sh       # MODEL=/ckpt, port 8000
 tpc_kernels/serve_deepseek_v41_gaudi3.sh --build   # build + serve in one step
+tpc_kernels/serve_deepseek_v41_gaudi3.sh --512k    # 512K ctx: MAX_MODEL_LEN=524288, GPU_MEMORY_UTILIZATION=0.7
 # extra arguments are passed through to `vllm serve`, e.g. --port 8001
 ```
 
@@ -69,6 +70,11 @@ and runs `vllm serve` with the validated flags (`--max-num-seqs 1`,
 
 Expected: ~2 min model load + ~180 s warmup (24 prompt + 5 decode buckets) and
 **~16.8 ms/token (59.7 tok/s)** decode at 8-10K context.
+
+`--512k` enables the 512K context configuration (524288 tokens, FP8 SWA KV cache:
+3.125 MiB per 128-token block, 4856 blocks at util 0.7 = 621K tokens; warmup
+~215-225 s). Verified: 485K-token prompt answered correctly, decode at 8-10K
+unchanged (17.34/17.42 ms/token), GSM8K full 1233/1319 (93.48%).
 
 ## Build
 
