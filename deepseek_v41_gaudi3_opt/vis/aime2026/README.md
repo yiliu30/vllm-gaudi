@@ -13,6 +13,19 @@ Protocol: greedy (temperature 0.0, top_p 1.0), `chat_template_kwargs.reasoning_e
 | H200 (`sc09super21-h200`, `deepseek-ai/DeepSeek-V4.1-Flash-1017`) | **27/30** | **90.0%** | 4 | 26/26 = 100% | 9,350 | 766 s |
 | Gaudi 3 (`sc09dell02`, `max_num_seqs 8`, 512K cfg) | **24/30** | **80.0%** | 6 | 24/24 = 100% | 11,973 | 2,287 s |
 
+Retry of the truncated problems (repetition_penalty=1.1)
+- All 32K-truncated outputs were degenerate repetition loops (`3+? 3+? ...`, `36*36 = 1296? ...`),
+  so a larger `max_tokens` alone cannot help. Retried the 7 union-affected problems
+  (07,08,09,11,15,17,30) with greedy + `repetition_penalty=1.1` (effort 100, 32K cap, c=7):
+
+| server | retry correct | newly fixed | combined score |
+| --- | ---: | --- | ---: |
+| H200 | 6/7 | 08, 15, 30 | **30/30 = 100%** |
+| Gaudi 3 | 5/7 | 07, 09, 17, 30 | **28/30 = 93.3%** |
+
+- Still failing after retry: `aime2026_11` (both servers, 32K cap again) and `aime2026_15` (Gaudi 3).
+- Files: `h200_retry_rp11_n1.json`, `gaudi_retry_rp11_n1.json`.
+
 Notes
 - Every incorrect result is a `max_tokens=32768` truncation (`finish_reason=length`); no
   wrong final answers were produced. At `reasoning_effort=100` several problems think past
