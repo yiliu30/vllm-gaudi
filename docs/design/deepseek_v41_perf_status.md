@@ -40,6 +40,9 @@ already FP8-round-tripped, 99.7% bit-exact through the e4m3 cast). KV per block 
 `GPU_MEMORY_UTILIZATION=0.7`. Verified 2026-12-27: a 485,006-token prompt answered
 correctly (`17*23 -> 391`); prefix-cache hit on the same prompt re-served in 1.8 s;
 cold 485K prefill TTFT ~171 s; decode at 485K ~50 ms/token.
+Re-verified on the production server (sc09dell02, 512K defaults): 480,044-token prompt
+answered `391`, cold prefill 118.7 s, prefix-cache hit 1.5 s, KV pool 620,928 tokens
+(1.18x concurrency at 524,288), warmup 248 s, decode 17.20 ms/token at ~150 ctx.
 
 ### Context ceiling notes (measured 2026-12-27, before the FP8 SWA change)
 
