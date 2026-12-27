@@ -109,6 +109,10 @@ file). Prefills stay single-request (`VLLM_PROMPT_BS_BUCKET_MAX=1`), decodes bat
   ~155K, 2 x ~310K, or 1 x 512K). No 8 x 512K — 8 x 4096 blocks would need 6.7x the pool.
 - Prod re-verification after the `max_num_seqs=8` deploy (sc09dell02): bs=1 8K/1K 17.55 ms TPOT
   (fresh seed), bs=8 8K/1K 157.4 tok/s / 44.8 ms TPOT; `codex-gaudi` smoke test OK.
+- c16/c32 (test server `max_num_seqs=32`, runtime fallback decode buckets for bs 12/18/24/30/32):
+  **243 / 347 tok/s** aggregate, TPOT 55.1 / 70.8 ms, TTFT 10.9 / 21.4 s. The H200 reference
+  (`sc09super21-h200`, `DeepSeek-V4.1-Flash-1017`, same bench/seeds) reaches 630 / 875 / 1245 tok/s
+  at c8/c16/c32 vs Gaudi 156 / 243 / 347 (3.6-4.7x gap); single-stream 100 vs 52 tok/s.
 - Decode graphs use the **longest per-row block count** quantised to the decode bucket ladder
   (`_v41_decode_row_block_ladder`) for the block-table and indexer widths; the bucket's block
   dimension itself is the batch sum under non-contiguous paged attention, and using it directly
