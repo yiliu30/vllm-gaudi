@@ -1,7 +1,8 @@
 # DeepSeek V4.1 Flash on Gaudi 3 — decode latency optimization brief
 
 ## Goal
-Production serves DeepSeek V4.1 Flash 1017 via vllm-gaudi on 8x Gaudi 3 (sc09dell02-g3, container vgdev,
+Production serves DeepSeek V4.1 Flash **1214** via vllm-gaudi on 8x Gaudi 3 (sc09dell02-g3, container vgdev,
+switched from 1017 on 2026-12-27; see `vis/aime2026/README.md`),
 127.0.0.1:8000) as a Codex provider with `model_reasoning_effort = "max"`.
 Max-effort requests generate ~500-2000 hidden reasoning tokens, so latency is dominated by decode
 throughput. Current decode: ~33.8 ms/token (~29.6 tok/s) at 8K context, ~33.1 ms/token at 10K context,
@@ -9,7 +10,7 @@ with prefix cache hit (TTFT ~0.1s). Goal: raise decode throughput without regres
 (baseline fullset offline: 1228/1319 = 93.1%; patched first 256: 243/256 = 94.9%).
 
 ## Production config (do not disturb sc09dell02)
-- Model: /ckpt = DeepSeek-V4.1-Flash-1017, FP8 weights / FP4 experts, 40 layers, H=5120, 384 routed
+- Model: /ckpt = DeepSeek-V4.1-Flash-1214 (formerly 1017; `/tmp/dsv41-1017` kept for rollback), FP8 weights / FP4 experts, 40 layers, H=5120, 384 routed
   experts top-6, EP=8 (48 local experts/rank), TP=8, 8 Indexer layers, 4 compressor layers, 2 Engram layers.
 - Decode runs eager `PT_HPU_LAZY_MODE=0` with regional torch.compile (each decoder layer is one compiled region),
   static shapes (`VLLM_T_COMPILE_DYNAMIC_SHAPES=0`), bucket file `/work/dsv41_codex_buckets.txt`:
