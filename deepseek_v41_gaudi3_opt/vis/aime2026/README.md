@@ -26,6 +26,14 @@ Retry of the truncated problems (repetition_penalty=1.1)
 - Still failing after retry: `aime2026_11` (both servers, 32K cap again) and `aime2026_15` (Gaudi 3).
 - Files: `h200_retry_rp11_n1.json`, `gaudi_retry_rp11_n1.json`.
 
+Ablation on the two lingering problems (11, 15) — Gaudi 3
+- `VLLM_HPU_DSV41_SWA_FP8=0` (BF16 SWA KV; 128K cfg, c=2): both 11 and 15 still hit the 32K cap.
+- `VLLM_HPU_DSV41_DENSE_FP8=1` (FP8 dense; 128K cfg, c=2): both still hit the 32K cap.
+- So neither the FP8 SWA KV cache nor the dense-FP8 path explains the trajectory difference;
+  remaining candidates: MXFP4→per-row-FP8 expert path (no toggle), attention/indexer/reduction
+  numerics, and batching nondeterminism (ablations ran at 128K cfg / bs=2 vs original 512K / bs≈6-8).
+- Files: `gaudi_ablation_swa_fp8_off_11_15.json`, `gaudi_ablation_dense_fp8_on_11_15.json`.
+
 Notes
 - Every incorrect result is a `max_tokens=32768` truncation (`finish_reason=length`); no
   wrong final answers were produced. At `reasoning_effort=100` several problems think past
