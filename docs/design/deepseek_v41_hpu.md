@@ -49,6 +49,47 @@
 - The loader installs a model-specific tensor iterator filter so other EP ranks do not load
   expert weights they do not own.
 
+## Differences from the native DeepSeek reference
+
+The checkpoint ships DeepSeek's minimal reference implementation (`/ckpt/inference/model.py`,
+`kernel.py`, `engram.py`, `generate.py` — "a readable reference implementation rather than a
+production serving engine"). Our HPU partition implements the same model math on the same
+weights and config fields, but re-implements the execution machinery for vLLM on Gaudi 3.
+Intentional differences:
+
+| Area | Native reference (`/ckpt/inference`) | Gaudi 3 HPU partition |
+| --- | --- | --- |
+| Execution / serving | Plain loop: one prefill forward over `min_prompt_len` tokens, then one token per step (right-padded batch, static `max_batch_size`); no scheduler, paging, streaming or API | vLLM v1 engine: continuous batching, chunked prefill (8K), scheduler, OpenAI / Responses API, reasoning + tool-call parsers; production runs batch-1 buckets (`--max-num-seqs 1`) |
+| KV cache layout | Static per-layer buffers (`window_kv_cache[bs,128,d]`, `compress_kv_cache[bs, max_seq/ratio, d]`, `k_cache[bs, max_seq/ratio, 128]`) indexed by absolute `start_pos`; sources write, consumers read via `shared_attn` globals | Paged caches (128-token blocks) in one shared block-table group; source layers aliased by `resolve_kv_cache_aliases`; block manager + eviction; SWA cache in FP8 e4m3 (native window KV is also FP8 via `act_quant`) |
+| Prefix caching | None (absolute-position addressing) | `--enable-prefix-caching` over vLLM's block manager; block-aligned, so ratio-2 compressor groups never split and no pending tail is saved or restored |
+| Compressor tail state | `kv_state` / `score_state` `[max_batch_size, ratio, head_dim]` indexed by batch row | Per-live-request slot in `max_num_seqs` device buffers (`v41_req_slots` metadata), since requests enter and leave dynamically |
+| Attention compute | One TileLang `sparse_attn` over concatenated window (128) + compressed top-k (512) indices (`-1` = empty slot); per-head `attn_sink` handled inside the kernel | `torch.ops.hpu.sdpa_recomp_fwd` with FP32 softmax over 512-query tiles (compressed layers) / 1024-query tiles (SWA-only); sink applied explicitly via `lse` and `alpha = sigmoid(lse - sink)`; manual FP32 `_attend_fast` fallback and decode path; TPC decode kernels for norm / RoPE / quant |
+| Indexer (two-level top-k) | TileLang FP4 index keys/queries (block 32, e8m0); candidate source layer 20 keeps 2048 blocks x 8 by block max; other index sources mask to candidates; top `index_topk=512`; `all_reduce` across TP | Same algorithm; QK matmul in FP32 when compressed width <= 8192 (short-context accuracy) and BF16 MME above; ReLU / head reduction / slot selection FP32; prefill query tiles sharded over TP with float32 MAX all-reduce of the slot table; candidate gather before top-k; top-k written as physical cache slots; vectorized decode top-k (`tile_q=16`, 16K-key chunks) |
+| Quantisation of activations / KV | Dense weights FP8 e4m3 (block 32, ue8m0) consumed by TileLang `fp8_gemm`; compressed KV latent FP4 block 16 with e4m3 scales; indexer keys/queries FP4 block 32 e8m0; attention output quantised to FP8 before `wo_a`; TileLang FP4 GEMMs for experts | Same checkpoint quantisation re-done at load as per-row FP8 for HPU GEMM (`VLLM_HPU_DSV41_DENSE_FP8=0` falls back to BF16); compressed KV latent and indexer k/q use the same FP4/FP8 round-trip as fake quant in BF16 (`fake_fp4`, `quant_roundtrip`); no FP4 GEMM on Gaudi |
+| Routed experts | `torch.float4_e2m1fn_x2` weights with TileLang `fp4_gemm` (FP8 act x FP4 weight); per-expert Python loop; SwiGLU clamps in FP32 | MXFP4 checkpoint converted at load to per-row FP8; expert-parallel sharded (EP=8 = TP=8) with a loader filter; native fused HPU MoE while compiling, grouped FP8 GEMMs (fixed capacity + overflow pass) in eager; N256 TPC decode ops |
+| Parallelism | Torchrun TP: column/row parallel linears, `ParallelEmbedding`, `ParallelHead` (all-gather logits), experts sharded per rank, `dist.all_reduce` in the indexer and in Engram | TP=8 + EP=8 (`--enable-expert-parallel`): vocab-parallel embedding/head (vLLM `VocabParallelEmbedding` / `ParallelLMHead`), attention and heads TP-sharded, experts EP-sharded; fp32 MoE all-reduce by all-gather + fp32 sum; BF16 `_c10d_functional.all_reduce`; Engram lookup + `wkv` token-sharded over TP |
+| Engram | FP8 embedding sharded over rows per rank; `F.embedding` + dequant + `all_reduce` on device | Tables kept host-resident and `mmap`ed (only requested rows faulted in); embedding tensors dropped from HBM; lookups + `wkv` token-sharded over TP; token-chunked to bound temporary HBM |
+| mHC | `hc_mixes` (rsqrt-normalised projection) -> TileLang `hc_split_sinkhorn` (20 iters); `hc_pre` / `hc_post` in FP32; coefficients flow to the next sub-layer via `pre_mix` | Same math; explicit 4-term sums for `hc == 4` Sinkhorn; TPC `control_gemv_rrms`, `mhc_gates_f32`, `mhc_gates_post` (collapsed decode) on decode |
+| RoPE | Precomputed `freqs_cis` per layer: SWA-only layers use `rope_theta=10000`; compressed layers use YaRN (`compress_rope_theta=160000`, `original_seq_len=65536`, factor 16) | Same tables (plain + compressed/YaRN) extended to `max_position=1,048,576`; TPC `rope` / `rope_inverse` on decode |
+| Prefill decoder replay (YOCO) | Not present — layers 20-39 run on all prompt tokens | Optional (`VLLM_DSV41_DECODER_REPLAY=auto`): layers 0-19 run the full prompt, layer 20 populates compressed/indexer caches, layers 20-39 run only on the trailing `keep` tokens (default 256); disabled while prefix caching is on |
+| DSpark / MTP | Forward path implemented (`forward_spec`, `DSparkBlock`, Markov/confidence heads; 3 MTP layers, block 5), no draft loop | Not implemented; MTP tensors skipped at load; no speculative decoding |
+| Vision | ViT + aligner + image spans (`vision.py`, `image_processor.py`) | Text-only; vision tensors skipped at load |
+| Sampling | `sample()` in `generate.py` | vLLM sampler and OpenAI-compatible API, `--reasoning-parser deepseek_v41`, `--tool-call-parser deepseek_v41` |
+
+Where the partition must match the reference (verified by the GSM8K full-set regression):
+
+- Weight names and quantisation layout: block-32 FP8 with ue8m0 scales for dense and attention
+  weights, MXFP4 for routed experts, FP8 Engram tables.
+- Attention semantics: window 128, `kv_source_layers` 2/8/14/20, `index_source_layers`
+  2/8/14/20/24/28/32/36, candidate source layer 20 with `candidate_topk_blocks=2048` and
+  `candidate_block_size=8`, `index_topk=512`, per-head `attn_sink`, and the YaRN table for
+  compressed KV (`compress_rope_theta=160000`).
+- Compression maths: ratio-1 projection, ratio-2 softmax-pooled gate with a pending tail, and
+  the pre-RoPE latent handed to the indexer.
+- mHC (4 copies, 20 Sinkhorn iterations, `hc_eps=1e-6`), MoE routing (sqrtsoftplus, top-6,
+  `route_scale=1.5`, SwiGLU clamps at 10.0) and Engram (compressed-vocab n-gram hashing and
+  sqrt-sigmoid gate).
+
 ## KV-cache and prefix-caching design
 
 All V4.1 caches use `MLAAttentionSpec` with a 128-token block size and `FullAttentionManager`.
