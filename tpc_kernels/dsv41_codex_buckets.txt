@@ -1,0 +1,5 @@
+# Codex/Responses serving buckets.
+# Prompt: (batch_size, query_len, context_blocks)
+(1, [128, 512, 2048, 8192], [0, 8, 62, 244, 576, 1024])
+# Decode: (batch_size, 1, context_blocks)
+(1, 1, [8, 64, 256, 576, 1024])

@@ -25,6 +25,9 @@ Vendored TPC kernel sources, host glue and PT2 op bindings used by
 | `deepseek_v4/include/`, `tests/`, `CMakeLists.txt`, `NOTICE` | headers, tests, build files |
 | `flashinfer_gaudi/` | shared norm/attention math headers |
 | `tools/` | `build_db.py` (kernel DB), `build_pt2.py` (PT2 op libs), `compile_tpc.py` |
+| `build_tpc.sh` | one-shot build of the kernel DB + all five PT2 op libraries |
+| `serve_deepseek_v41_gaudi3.sh` | one-step server launcher with the tuned config (`--build` to build first) |
+| `dsv41_codex_buckets.txt` | prompt / decode bucket file used by the launcher |
 
 ## Ops used by the model (decode)
 
@@ -42,44 +45,79 @@ Vendored TPC kernel sources, host glue and PT2 op bindings used by
 | `custom_deepseek_v41_mhc_gates_f32_gaudi2` | mHC gates (softmax + Sinkhorn) |
 | `custom_deepseek_v41_mhc_gates_post_gaudi2` | mHC hc_post + next hc_pre (collapsed decode) |
 
+## One-step reproducer
+
+Inside the Habana container, from the vllm-gaudi checkout:
+
+```bash
+# build the TPC kernel DB + the five PT2 op libraries into $DSV41_TPC_BUILD_DIR
+tpc_kernels/build_tpc.sh                       # default /work/build_tpc
+
+# start the server with the tuned configuration (builds first if --build is given)
+tpc_kernels/serve_deepseek_v41_gaudi3.sh       # MODEL=/ckpt, port 8000
+tpc_kernels/serve_deepseek_v41_gaudi3.sh --build   # build + serve in one step
+# extra arguments are passed through to `vllm serve`, e.g. --port 8001
+```
+
+`serve_deepseek_v41_gaudi3.sh` exports the full configuration
+(`GC_KERNEL_PATH`, `VLLM_HPU_DSV4_TPC_SINKHORN`, `VLLM_HPU_DSV41_TPC_ATTN`,
+`VLLM_HPU_DSV41_DENSE_FP8=0`, `VLLM_T_COMPILE_DYNAMIC_SHAPES=0`,
+`VLLM_FULL_WARMUP=false`, `VLLM_BUCKETING_FROM_FILE=tpc_kernels/dsv41_codex_buckets.txt`)
+and runs `vllm serve` with the validated flags (`--max-num-seqs 1`,
+`--max-model-len 131072`, `--gpu-memory-utilization 0.5`, `--enable-prefix-caching`,
+`--reasoning-parser deepseek_v41`, `--tool-call-parser deepseek_v41`).
+
+Expected: ~2 min model load + ~180 s warmup (24 prompt + 5 decode buckets) and
+**~16.8 ms/token (59.7 tok/s)** decode at 8-10K context.
+
 ## Build
 
-Kernel DB (all kernels compiled for Gaudi 3; host glue embedded via `objcopy`):
+`build_tpc.sh` runs the steps below; the individual commands are:
+
+### 1. Kernel DB (250 kernels, `tpc-clang -march=gaudi3`)
 
 ```bash
 python3 tpc_kernels/tools/build_db.py \
-  --src tpc_kernels/deepseek_v4 \
-  --db  /work/build_tpc/db \
-  --out /work/build_tpc/libdeepseek_v4_gaudi2_kernels.so \
-  --jobs 32
+  --src tpc_kernels/deepseek_v4 --db "$BUILD_DIR/db" \
+  --out "$BUILD_DIR/libdeepseek_v4_gaudi2_kernels.so" --jobs 32
 ```
 
-PT2 op libraries (each `*.cpp` self-registers its ops through `TORCH_LIBRARY_FRAGMENT`
-and `habana::KernelRegistry`; build only the files you need):
+### 2. PT2 op libraries
+
+Each `*.cpp` self-registers its ops through `TORCH_LIBRARY_FRAGMENT` +
+`habana::KernelRegistry`; build only the files needed for each library:
 
 ```bash
 B="python3 tpc_kernels/tools/build_pt2.py --src-dir tpc_kernels/deepseek_v4/pytorch --out"
-# mHC sinkhorn
-$B /work/build_tpc/hpu_dsv4_sinkhorn_pt2.so hpu_dsv4_sinkhorn_pt2.cpp
+# mHC Sinkhorn
+$B "$BUILD_DIR/hpu_dsv4_sinkhorn_pt2.so" \
+   hpu_dsv4_sinkhorn_pt2.cpp
+# attention / indexer / compressor ops
+$B "$BUILD_DIR/hpu_dsv41_attn_pt2.so" \
+   hpu_dsv41_attention_norm_quant_pt2.cpp hpu_dsv41_candidate_coordinates_pt2.cpp \
+   hpu_dsv41_candidate_gather_pt2.cpp hpu_dsv41_compressor_batch_gather_pt2.cpp \
+   hpu_dsv41_compressor_batch_pt2.cpp hpu_dsv41_compressor_pair_pt2.cpp \
+   hpu_dsv41_csa2_prep_pt2.cpp hpu_dsv41_decoded_kv_pt2.cpp hpu_dsv41_index_pt2.cpp \
+   hpu_dsv41_kv_norm_rope_pt2.cpp hpu_dsv41_kv_pack_pt2.cpp \
+   hpu_dsv41_quant_roundtrip_pt2.cpp hpu_dsv41_rope_pt2.cpp \
+   hpu_dsv41_swa_pack_pt2.cpp hpu_dsv4_sparse_attn_pt2.cpp
+# MoE N256 expert ops / router
+$B "$BUILD_DIR/hpu_dsv41_moe_pt2.so" \
+   hpu_dsv41_bf16_linear_f32_pt2.cpp hpu_dsv41_expert_n256_pt2.cpp \
+   hpu_dsv41_feature_silu_pt2.cpp hpu_dsv41_router_logits_top6_pt2.cpp \
+   hpu_dsv41_router_top6_pt2.cpp
 # mHC gates / post-collapse
-$B /work/build_tpc/hpu_dsv41_mhc_pt2.so \
-   hpu_dsv41_mhc_gates_pt2.cpp hpu_dsv41_mhc_gates_post_pt2.cpp \
-   hpu_dsv41_mhc_post_collapse_pt2.cpp hpu_dsv41_mhc_post_collapse_f32_pt2.cpp \
+$B "$BUILD_DIR/hpu_dsv41_mhc_pt2.so" \
+   hpu_dsv41_mhc_gates_post_pt2.cpp hpu_dsv41_mhc_gates_pt2.cpp \
+   hpu_dsv41_mhc_post_collapse_f32_pt2.cpp hpu_dsv41_mhc_post_collapse_pt2.cpp \
    hpu_dsv41_prefill_mhc_pt2.cpp
-# mHC control GEMV / RRMS
-$B /work/build_tpc/hpu_dsv41_control_pt2.so hpu_dsv41_control_gemv_pt2.cpp
-# attention / indexer TPC ops
-$B /work/build_tpc/hpu_dsv41_attn_pt2.so \
-   hpu_dsv41_csa2_prep_pt2.cpp hpu_dsv41_kv_norm_rope_pt2.cpp \
-   hpu_dsv41_quant_roundtrip_pt2.cpp hpu_dsv41_rope_pt2.cpp hpu_dsv41_kv_pack_pt2.cpp \
-   ... (add the remaining cpp files that define the ops listed above)
-# MoE N256 expert ops
-$B /work/build_tpc/hpu_dsv41_moe_pt2.so hpu_dsv41_expert_n256_pt2.cpp \
-   hpu_dsv41_grouped_n256_pt2.cpp hpu_dsv41_feature_silu_pt2.cpp ...
+# mHC control GEMV + RRMS
+$B "$BUILD_DIR/hpu_dsv41_control_pt2.so" \
+   hpu_dsv41_control_gemv_pt2.cpp
 ```
 
 `build_pt2.py` links `-lhabana_pytorch2_plugin -lhabana_pytorch_backend` (the non-`.upstream`
-bridge libraries; `.upstream` variants cause duplicate operator registration).
+bridge libraries; the `.upstream` variants cause duplicate operator registration).
 
 ## Runtime wiring
 
