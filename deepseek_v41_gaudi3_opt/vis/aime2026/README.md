@@ -1,4 +1,44 @@
-# AIME 2026 — DeepSeek V4.1 Flash 1017: Gaudi 3 vs H200
+# AIME 2026 — DeepSeek V4.1 Flash: Gaudi 3 vs H200
+
+## Root cause of the 1017-vs-H200 gap: the H200 endpoint serves 1214 weights
+
+`sc09super21-h200:8000` exposes both `deepseek-ai/DeepSeek-V4.1-Flash-1214` and
+`deepseek-ai/DeepSeek-V4.1-Flash-1017`, but it loads one model directory,
+`/home/yiliu7/DeepSeek-V4.1-Flash-1214` (see `scripts/serve_deepseek_1214_d4567.sh`):
+the `1017` name is only a legacy alias, so both names serve **1214** weights. The Gaudi
+server serves `/ckpt` = **DeepSeek-V4.1-Flash-1017** (same `config.json` hash and tensor
+names, different weights; every sampled tensor hash differs; 1214 is a later release with
+substantially stronger math/agentic benchmarks, e.g. THU-ResearchMath 65.7 vs 42.7).
+
+Re-running the same AIME 2026 harness with **1214 weights on Gaudi 3** (`sc09super20`,
+128K config, same flags/buckets, `VLLM_HPU_DSV41_DENSE_FP8=0`, TPC on) gives
+**27/30 = 90.0%**, exactly matching H200-1214's 27/30 = 90.0%:
+
+| server (actual weights) | correct | acc | mean completion tok | wall |
+| --- | ---: | ---: | ---: | ---: |
+| H200 (`sc09super21-h200`, **1214** via alias) | 27/30 | 90.0% | 9,350 | 766 s |
+| Gaudi 3 (`sc09super20`, **1214**, BF16 dense) | **27/30** | **90.0%** | 8,501 | 1,814 s |
+| Gaudi 3 (`sc09dell02` prod, **1017**) | 24/30 | 80.0% | 11,973 | 2,287 s |
+
+- Per-problem agreement Gaudi-1214 vs H200-1214: 26/30. On the long shared solves the
+  trajectories align closely (`aime2026_09`: 6,188 vs 6,224 tokens; `aime2026_11`: 18,476
+  vs 18,701 tokens). All four disagreements (08, 26, 29, 30) are 32K-cap truncations.
+- First-token logprob probes agree in distribution shape for the same weights: on
+  `"The capital of France is"` the 1017 weights rank `"The"` second
+  (`' Paris' -1.015`, `'The' -2.327`), while 1214 ranks `' ____'` second on both
+  (`Gaudi-1214: ' Paris' -0.310, ' ____' -3.435`; `H200-1214: ' Paris' ~-0.11`).
+- Residual Gaudi-1214 vs H200-1214 logprob deltas are ±0.05–0.35 nat on trivial prompts,
+  within the H200 endpoint's own batch-dependent jitter (up to 0.28 std across repeats).
+  An env-gated block-32 MXFP8 dense-activation path (`VLLM_HPU_DSV41_DENSE_MXFP8=1`,
+  matching official MXFP8 activations) did not reduce the deltas further, so this is
+  numeric-sensitivity noise rather than an accuracy bug.
+
+**Conclusion:** the 1017-vs-H200 AIME gap is a checkpoint-version difference (1017 vs 1214),
+not a Gaudi 3 implementation regression. Gaudi 3 loads 1214 unchanged (identical config and
+tensor names); mount/copy `/home/yiliu7/DeepSeek-V4.1-Flash-1214` as `/ckpt` in the container
+to match the H200 reference. Files: `gaudi_1214_greedy_n1.json`.
+
+## 1017 run (Gaudi 3 vs H200-1214 reference)
 
 Dataset: `MathArena/aime_2026` (HF, sha `d61f486805306e6e6b5913504c07763a99e1b112`, 30 problems).
 Prompt / extraction / scoring mirror Gaudi-deepinfer `eval/aime/bench.py`:
@@ -10,7 +50,7 @@ Protocol: greedy (temperature 0.0, top_p 1.0), `chat_template_kwargs.reasoning_e
 
 | server | correct | acc | hit 32K cap | acc on non-truncated | mean completion tok | wall |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| H200 (`sc09super21-h200`, `deepseek-ai/DeepSeek-V4.1-Flash-1017`) | **27/30** | **90.0%** | 4 | 26/26 = 100% | 9,350 | 766 s |
+| H200 (`sc09super21-h200`, alias `…-1017`, actually **1214** weights) | **27/30** | **90.0%** | 4 | 26/26 = 100% | 9,350 | 766 s |
 | Gaudi 3 (`sc09dell02`, `max_num_seqs 8`, 512K cfg) | **24/30** | **80.0%** | 6 | 24/24 = 100% | 11,973 | 2,287 s |
 
 Retry of the truncated problems (repetition_penalty=1.1)

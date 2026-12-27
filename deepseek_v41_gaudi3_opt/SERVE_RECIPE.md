@@ -31,6 +31,15 @@ Concurrency 8 (`--max-num-seqs 8`) enabled the same day: 157 tok/s aggregate at 
   buckets beyond `max_model_len` are filtered out, so the same file serves 128K and 512K).
 - Serve script: `/work/serve_vllm.sh` (backup of pre-optimization script: `serve_vllm.sh.bak_preopt`).
 
+## Model versions (1017 vs 1214)
+- **1017**: `/ckpt` on sc09dell02 (host `/tmp/dsv41-1017`) — stage-1 model, AIME 2026 24/30 (80.0%).
+- **1214**: `/home/yiliu7/DeepSeek-V4.1-Flash-1214` (same Weka `/home`; identical `config.json`
+  and tensor names, different weights). Verified on sc09super20: AIME 2026 **27/30 (90.0%)**,
+  matching the H200 reference endpoint — note `sc09super21-h200:8000` actually serves 1214 under
+  both `…-1214` and `…-1017` aliases (`scripts/serve_deepseek_1214_d4567.sh`).
+- To serve 1214 on Gaudi: mount/copy it as `/ckpt` (e.g.
+  `-v /home/yiliu7/DeepSeek-V4.1-Flash-1214:/ckpt:ro`) and use the same command; no code changes needed.
+
 ## Start / restart
 ```bash
 cd /home/yiliu7/dsv41-g3

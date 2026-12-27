@@ -125,7 +125,8 @@ file). Prefills stay single-request (`VLLM_PROMPT_BS_BUCKET_MAX=1`), decodes bat
 | GSM8K full 1319 (5-shot, greedy, flexible-extract, BF16 SWA KV) | **1230/1319 = 93.25%** | offline harness, final code |
 | GSM8K full 1319 (FP8 SWA KV, current default) | **1233/1319 = 93.48%** | 22 lost / 25 gained vs BF16 SWA (batch noise); no regression |
 | GSM8K full 1319 (max_num_seqs=8 + 8-seq bucket file + 512K config) | **1228/1319 = 93.10%** | 24 lost / 19 gained vs 1233 run (batch noise); no regression |
-| AIME 2026 (30, greedy, effort 100, 32K cap) | **24/30 = 80.0%** | H200 ref 27/30 = 90.0%; all misses are 32K-token truncations (repetition loops). Retry of the 7 hit-32k problems with `repetition_penalty=1.1`: Gaudi 5/7 → **28/30 = 93.3%**, H200 6/7 → 30/30 = 100%. Ablation on lingering 11/15: `SWA_FP8=0` and `DENSE_FP8=1` both still cap at 32K → not the FP8 SWA/dense path; `vis/aime2026/` |
+| AIME 2026, **1017** (`/ckpt`, 30, greedy, effort 100, 32K cap) | **24/30 = 80.0%** | Retry of the 7 hit-32k problems with `repetition_penalty=1.1`: Gaudi 5/7 → **28/30 = 93.3%**. All misses are 32K-token truncations (repetition loops). |
+| AIME 2026, **1214** (same harness, Gaudi super20) | **27/30 = 90.0%** | **Root cause found**: H200 `sc09super21-h200` serves `/home/yiliu7/DeepSeek-V4.1-Flash-1214` under both `…-1214` and `…-1017` aliases (`scripts/serve_deepseek_1214_d4567.sh`), so the earlier H200 27/30 was 1214 weights, not 1017. Gaudi-1214 matches H200-1214 (27/30, 26/30 per-problem agreement; `aime2026_09`/`11` token counts 6,188/6,224 and 18,476/18,701). No Gaudi accuracy regression; residual ±0.05–0.35 nat logprob deltas are H200-batch-jitter/numeric noise. Details: `vis/aime2026/README.md`. |
 | pre-optimization baseline (same harness) | 1228/1319 = 93.10% | no regression |
 | GSM8K first-256 subsets | 236–243 / 256 | batched eval is noisy: ±4 run-to-run |
 
