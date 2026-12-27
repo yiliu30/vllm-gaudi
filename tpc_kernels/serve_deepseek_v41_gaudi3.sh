@@ -47,13 +47,24 @@ export VLLM_HPU_DSV4_TPC_SINKHORN=1
 export VLLM_HPU_DSV41_TPC_ATTN=1
 export VLLM_BUCKETING_FROM_FILE="$BUCKET_FILE"
 
+# --- locate vllm (PATH install, or the /work/vllm_runtime_site target install) --
+if command -v vllm >/dev/null 2>&1; then
+    VLLM_BIN="${VLLM_BIN:-$(command -v vllm)}"
+elif [[ -x /work/vllm_runtime_site/bin/vllm ]]; then
+    export PYTHONPATH="/work/vllm_runtime_site:/work/port/vllm-gaudi${PYTHONPATH:+:${PYTHONPATH}}"
+    VLLM_BIN="${VLLM_BIN:-/work/vllm_runtime_site/bin/vllm}"
+else
+    VLLM_BIN="${VLLM_BIN:-vllm}"
+fi
+
 echo "== DeepSeek V4.1 Flash (Gaudi 3) serve"
 echo "   repo:      $REPO_ROOT"
 echo "   model:     $MODEL"
 echo "   tpc build: $BUILD_DIR"
 echo "   buckets:   $BUCKET_FILE"
+echo "   vllm:      $VLLM_BIN"
 
-exec vllm serve "$MODEL" \
+exec "$VLLM_BIN" serve "$MODEL" \
     --served-model-name "$SERVED_NAME" \
     --tokenizer "$MODEL" --tokenizer-mode deepseek_v41 --trust-remote-code \
     --dtype bfloat16 --tensor-parallel-size 8 --enable-expert-parallel \
