@@ -107,6 +107,8 @@ file). Prefills stay single-request (`VLLM_PROMPT_BS_BUCKET_MAX=1`), decodes bat
   steps interleave with prefill chunks (ITL spikes ~1 s during those steps).
 - KV is shared: `4851 blocks = 619,392 tokens` across concurrent sequences (e.g. 8 x ~77K, 4 x
   ~155K, 2 x ~310K, or 1 x 512K). No 8 x 512K — 8 x 4096 blocks would need 6.7x the pool.
+- Prod re-verification after the `max_num_seqs=8` deploy (sc09dell02): bs=1 8K/1K 17.55 ms TPOT
+  (fresh seed), bs=8 8K/1K 157.4 tok/s / 44.8 ms TPOT; `codex-gaudi` smoke test OK.
 - Decode graphs use the **longest per-row block count** quantised to the decode bucket ladder
   (`_v41_decode_row_block_ladder`) for the block-table and indexer widths; the bucket's block
   dimension itself is the batch sum under non-contiguous paged attention, and using it directly
