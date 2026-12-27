@@ -9,6 +9,7 @@ Last updated: 2026-12-27 (production deployment).
 | --- | --- |
 | Hardware | 8x Intel Gaudi 3, single node, TP=8 + EP=8 |
 | Server | `sc09dell02-g3`, container `vgdev`, `vllm serve` (vLLM v1 + vllm-gaudi) |
+| Model | **DeepSeek-V4.1-Flash-1214** (prod since 2026-12-27, `/tmp/dsv41-1214`; identical config/tensor names to 1017; rollback `/tmp/dsv41-1017`) |
 | Branch | `yiliu30/vllm-gaudi` → `deepseek-v41-gaudi3-tpc-opt` |
 | Launch | `tpc_kernels/serve_deepseek_v41_gaudi3.sh` (see `tpc_kernels/README.md`) |
 | Execution | `PT_HPU_LAZY_MODE=0`, static-shape torch.compile regions (`VLLM_T_COMPILE_DYNAMIC_SHAPES=0`) |
@@ -111,7 +112,7 @@ file). Prefills stay single-request (`VLLM_PROMPT_BS_BUCKET_MAX=1`), decodes bat
   (fresh seed), bs=8 8K/1K 157.4 tok/s / 44.8 ms TPOT; `codex-gaudi` smoke test OK.
 - c16/c32 (test server `max_num_seqs=32`, runtime fallback decode buckets for bs 12/18/24/30/32):
   **243 / 347 tok/s** aggregate, TPOT 55.1 / 70.8 ms, TTFT 10.9 / 21.4 s. The H200 reference
-  (`sc09super21-h200`, `DeepSeek-V4.1-Flash-1017`, same bench/seeds) reaches 630 / 875 / 1245 tok/s
+  (`sc09super21-h200`, alias `DeepSeek-V4.1-Flash-1017` = **1214** weights, same bench/seeds) reaches 630 / 875 / 1245 tok/s
   at c8/c16/c32 vs Gaudi 156 / 243 / 347 (3.6-4.7x gap); single-stream 100 vs 52 tok/s.
 - Decode graphs use the **longest per-row block count** quantised to the decode bucket ladder
   (`_v41_decode_row_block_ladder`) for the block-table and indexer widths; the bucket's block
