@@ -236,7 +236,7 @@ full K/V and the results simply concatenate; the output is unchanged apart from 
 ## DeepSeek-V4.1 Specific Parameters
 
 These flags apply only to the HPU `DeepseekV41ForCausalLM` partition (see
-`docs/design/deepseek_v41_hpu.md`). They are intended for debugging and performance comparison.
+`deepseek_v41_gaudi3_opt/deepseek_v41_hpu.md`). They are intended for debugging and performance comparison.
 
 | Parameter name | Description | Default value |
 | --- | --- | --- |

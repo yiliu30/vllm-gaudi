@@ -79,8 +79,8 @@ footprint and makes 512K fit (see above: 4856 blocks at util 0.7 = 621K tokens).
 ## vllm bench serve (production server, 512K config, random dataset)
 
 `vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --dataset-name random
---max-concurrency 1 --ignore-eos --num-prompts 4` (results: `docs/design/bench_vllm/bench_{8k_1k,16k_2k,64k_4k,128k_16k}.json`;
-chart: `docs/design/bench_vllm/vllm_bench_ttft_tpot.svg`; prompt tokens include the chat template):
+--max-concurrency 1 --ignore-eos --num-prompts 4` (results: `deepseek_v41_gaudi3_opt/vis/bench_{8k_1k,16k_2k,64k_4k,128k_16k}.json`;
+chart: `deepseek_v41_gaudi3_opt/vis/vllm_bench_ttft_tpot.svg`; prompt tokens include the chat template):
 
 | in / out | prompt tokens | TTFT mean (ms) | TTFT P50 | TTFT P90 | TPOT mean (ms) | TPOT P90 | output tok/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -168,4 +168,4 @@ tpc_kernels/serve_deepseek_v41_gaudi3.sh
 ```
 
 Benchmark: `bench_decode_full.py` (super20: `python3 /work/bench_decode_full.py`).
-Design background: `docs/design/deepseek_v41_hpu.md`; kernel details: `tpc_kernels/README.md`.
+Design background: `deepseek_v41_gaudi3_opt/deepseek_v41_hpu.md`; kernel details: `tpc_kernels/README.md`.
