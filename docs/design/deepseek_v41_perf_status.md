@@ -33,6 +33,27 @@ Notes: 128K is the configured and validated serving limit; the KV cache reserved
 0.5 utilization has headroom to ~250K tokens, but raising `--max-model-len` further also
 requires extending the bucket file (context-block buckets) and re-running warmup.
 
+### Context ceiling (measured, 2026-12-27)
+
+`--max-model-len 524288` (512K) fails at KV-cache allocation on 8x Gaudi 3:
+
+```
+ValueError: To serve at least one request with the model's max seq len (524288),
+(22.5 GiB KV cache is needed, which is larger than the available KV cache memory
+(10.51 GiB). ... the estimated maximum model length is 244864.
+```
+
+- HPU KV budget = `free_after_profiling x gpu_memory_utilization x (1 - VLLM_GRAPH_RESERVED_MEM)`
+  with `free_after_profiling ~= 23.4 GiB` (weights ~102.5 GB/rank: FP8 experts 66.8 GB +
+  MXFP4 N256 35.7 GB), `VLLM_GRAPH_RESERVED_MEM=0.1`.
+- At `--gpu-memory-utilization 0.5`: 10.51 GiB KV -> max ~244,864 tokens.
+- `524288` needs 22.5 GiB; even `--gpu-memory-utilization 1.0` yields only ~21.0 GiB
+  (~490K tokens), so **512K does not fit** on this node with the current weight footprint.
+- The model itself allows 1,048,576 positions (YaRN x16); the limit is memory + buckets
+  (the bucket file only covers context blocks up to 1024 = 131072 tokens).
+- To reach 512K: free ~2-4 GiB (e.g. drop the FP8 expert copies used for prefill, or reduce
+  `VLLM_GRAPH_RESERVED_MEM`), extend the prompt/decode context buckets, and re-validate.
+
 ## Decode performance (single request, greedy, final configuration)
 
 | context (tokens) | ms/token | tok/s | source |
