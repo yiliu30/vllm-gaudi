@@ -39,6 +39,10 @@ Concurrency 8 (`--max-num-seqs 8`) enabled the same day: 157 tok/s aggregate at 
   both `…-1214` and `…-1017` aliases (`scripts/serve_deepseek_1214_d4567.sh`).
 - To serve 1214 on Gaudi: mount/copy it as `/ckpt` (e.g.
   `-v /home/yiliu7/DeepSeek-V4.1-Flash-1214:/ckpt:ro`) and use the same command; no code changes needed.
+- **Production (2026-12-27)**: sc09dell02 `vgdev` now serves **1214** (`/ckpt` →
+  host `/tmp/dsv41-1214`); `/tmp/dsv41-1017` is kept for rollback. `serve_vllm.sh` falls back
+  to `/work/vllm_runtime_site/bin/vllm` + `PYTHONPATH=/work/vllm_runtime_site:/work/port/vllm-gaudi`
+  when vllm is not installed in the container image.
 
 ## Start / restart
 ```bash
