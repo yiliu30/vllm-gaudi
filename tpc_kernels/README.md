@@ -64,7 +64,7 @@ tpc_kernels/serve_deepseek_v41_gaudi3.sh --512k    # 512K ctx: MAX_MODEL_LEN=524
 (`GC_KERNEL_PATH`, `VLLM_HPU_DSV4_TPC_SINKHORN`, `VLLM_HPU_DSV41_TPC_ATTN`,
 `VLLM_HPU_DSV41_DENSE_FP8=0`, `VLLM_T_COMPILE_DYNAMIC_SHAPES=0`,
 `VLLM_FULL_WARMUP=false`, `VLLM_BUCKETING_FROM_FILE=tpc_kernels/dsv41_codex_buckets.txt`)
-and runs `vllm serve` with the validated flags (`--max-num-seqs 1`,
+and runs `vllm serve` with the validated flags (`--max-num-seqs 8`,
 `--max-model-len 131072`, `--gpu-memory-utilization 0.5`, `--enable-prefix-caching`,
 `--reasoning-parser deepseek_v41`, `--tool-call-parser deepseek_v41`).
 

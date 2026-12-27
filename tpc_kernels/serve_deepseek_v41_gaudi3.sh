@@ -3,7 +3,7 @@
 #
 # Reproduces the tuned configuration: TPC decode kernels (Sinkhorn, attention,
 # N256 experts, mHC), compiled decode prep/Engram, fp32 all-gather collective and
-# the batch-1 Codex bucket file.
+# the batch 1-8 Codex bucket file.
 #   -> ~16.8 ms/token decode (59.7 tok/s) at 8-10K ctx, GSM8K full 1230/1319.
 #
 # Usage (inside the Habana container, from the vllm-gaudi checkout):
@@ -15,7 +15,7 @@
 #             (VLLM_HPU_DSV41_SWA_FP8, default on)
 #
 # Environment overrides: MODEL (default /ckpt), SERVED_NAME, HOST, PORT,
-#   MAX_MODEL_LEN (131072), MAX_NUM_SEQS (1), MAX_NUM_BATCHED_TOKENS (8192),
+#   MAX_MODEL_LEN (131072), MAX_NUM_SEQS (8), MAX_NUM_BATCHED_TOKENS (8192),
 #   GPU_MEMORY_UTILIZATION (0.5), DSV41_TPC_BUILD_DIR (/work/build_tpc),
 #   VLLM_BUCKETING_FROM_FILE (tpc_kernels/dsv41_codex_buckets.txt).
 set -euo pipefail
@@ -78,7 +78,7 @@ exec "$VLLM_BIN" serve "$MODEL" \
     --tokenizer "$MODEL" --tokenizer-mode deepseek_v41 --trust-remote-code \
     --dtype bfloat16 --tensor-parallel-size 8 --enable-expert-parallel \
     --max-model-len "${MAX_MODEL_LEN:-131072}" \
-    --max-num-seqs "${MAX_NUM_SEQS:-1}" \
+    --max-num-seqs "${MAX_NUM_SEQS:-8}" \
     --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS:-8192}" \
     --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION:-0.5}" \
     --enable-prefix-caching \

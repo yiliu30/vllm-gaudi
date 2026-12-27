@@ -4520,6 +4520,23 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             merge_contents(dummy_prefill_input_batches[0], *dummy_prefill_input_batches[1:])
         return all_batches[0], dummy_prefill_input_batches[0] if dummy_prefill_input_batches else None
 
+    def _v41_decode_row_block_ladder(self) -> list[int]:
+        """Static per-row block-count ladder for DeepSeek-V4.1 decode buckets.
+
+        The HPU decode bucket's block dimension is the sum of block references over the
+        batch (non-contiguous paged attention). Quantising the actual longest per-row
+        block count to this ladder keeps the compiled block-table width and indexer
+        width static per ladder step without letting a bs > 1 batch over-estimate the
+        per-row context by the batch size.
+        """
+        max_blocks = max(
+            1, (int(self.max_model_len) + int(self.attn_block_size) - 1) // int(self.attn_block_size))
+        buckets = getattr(self.bucketing_manager, "decode_buckets", None) or []
+        ladder = sorted({int(b[2]) for b in buckets if 0 < int(b[2]) <= max_blocks})
+        if not ladder or ladder[-1] < max_blocks:
+            ladder.append(max_blocks)
+        return ladder
+
     def _create_decode_input_data(self,
                                   num_decodes,
                                   num_scheduled_tokens,
@@ -4942,10 +4959,16 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if self.is_deepseek_v41:
             if num_tokens != 1:
                 raise NotImplementedError("DeepSeek-V4.1 HPU does not support speculative decode")
-            v41_block_bucket = max(1, int(block_list.numel()))
             v41_max_blocks_per_req = max(
                 1, (int(self.max_model_len) + int(decode_block_size) - 1) // int(decode_block_size))
-            v41_bt_width = min(v41_block_bucket, v41_max_blocks_per_req)
+            # Per-row block bound: the decode bucket's block dimension is the sum over the
+            # batch, so using it as the per-row context bound inflates the compiled indexer
+            # width by the batch size at bs > 1. Quantise the actual longest row to the
+            # decode bucket ladder instead (identical to the bucket value at bs == 1).
+            row_blocks = max((len(r) for r in block_tables_list[:num_decodes]), default=0)
+            row_ladder = self._v41_decode_row_block_ladder()
+            v41_row_bucket = next((v for v in row_ladder if v >= row_blocks), row_ladder[-1])
+            v41_bt_width = max(1, min(v41_max_blocks_per_req, v41_row_bucket))
             bt_rows = []
             for block_table_row in block_tables_list[:padded_batch_size]:
                 if len(block_table_row) > v41_bt_width:
@@ -4984,8 +5007,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             v41_req_slots_d = async_h2d_copy(req_slots_d, dtype=torch.int32)
             v41_ngram_ids_d = torch.from_numpy(ngram_np)
             v41_query_lens_cpu = [1] * padded_batch_size
-            max_row_blocks = min(v41_max_blocks_per_req, v41_block_bucket)
-            v41_context_bucket = max_row_blocks * int(decode_block_size) - 1
+            v41_context_bucket = v41_bt_width * int(decode_block_size) - 1
             v41_context_lens_cpu = [v41_context_bucket] * padded_batch_size
 
         attn_metadata = HPUAttentionMetadataV1.make_decode_metadata(

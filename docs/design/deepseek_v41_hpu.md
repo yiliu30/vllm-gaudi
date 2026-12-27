@@ -226,6 +226,12 @@ All configurations remain above the DeepInfer Gaudi-3 baseline of **0.9227**.
 - Compiled serving uses the HPU fused MoE package. Eager runs use fixed-capacity grouped FP8
   GEMMs for batches at or above 16, with a separate overflow pass per expert when routes exceed
   the fixed capacity. Small eager batches and forced reference runs use a per-expert loop.
+- Decode graph shapes are derived from the **longest per-row block count**, quantised to the
+  decode bucket ladder (`_v41_decode_row_block_ladder`), not from the bucket's block count: under
+  non-contiguous paged attention that bucket dimension is the sum of block references over the
+  batch, which would inflate the compiled block-table and indexer widths by the batch size at
+  `max_num_seqs > 1`. At `bs == 1` the ladder value equals the decode bucket value, so
+  single-request graphs are unchanged; at `bs > 1` each row compiles at its own context width.
 
 ### Gaudi 3 TPC decode optimization
 

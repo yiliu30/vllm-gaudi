@@ -25,12 +25,12 @@ Last updated: 2026-12-27 (production deployment).
 | `--max-model-len` (repo script default, 128K config) | **131072** (128K tokens; `serve_deepseek_v41_gaudi3.sh`, `--512k` enables 524288) |
 | prompt chunking | `--max-num-batched-tokens 8192` (chunked prefill, 8K chunks) |
 | prompt bucket file | `(1, [128, 512, 2048, 8192], [0, 8, 62, 244, 576, 1024, 2048, 4096])` blocks |
-| decode bucket file | `(1, 1, [8, 64, 256, 576, 1024, 2048, 4096])` blocks (= up to 524288 tokens) |
+| decode bucket file | bs 1/2/4/8: `(1, 1, [8, 64, 256, 576, 1024, 2048, 4096])`, `(2|4|8, 1, [64, 256, 576, 1024, 2048, 4096])` blocks (sum of block refs across the batch) |
 | KV per block (SWA FP8) | **3.125 MiB** (was 5.625 MiB with BF16 SWA) |
 | KV capacity at `--gpu-memory-utilization 0.7` | 4856 blocks x 128 = **621,568 tokens** |
 | KV capacity at `--gpu-memory-utilization 0.5` | ~3390 blocks x 128 = ~434,000 tokens |
 | model positional limit | `max_position_embeddings = 1,048,576` (YaRN x16, original 65,536) |
-| concurrency | `--max-num-seqs 1` (batch-1 buckets; requests serialize) |
+| concurrency | `--max-num-seqs 8` (decode buckets bs 1/2/4/8; KV shared across sequences) |
 
 **512K support (enabled by the FP8 SWA KV cache)**: the SWA KV cache (40 layers, 89% of KV
 bytes) is stored in `float8_e4m3fn` (`VLLM_HPU_DSV41_SWA_FP8`, default on; the values are
@@ -89,12 +89,36 @@ chart: `docs/design/bench_vllm/vllm_bench_ttft_tpot.svg`; prompt tokens include 
 | 64K / 4K | 65568 | 11072 | 10898 | 12271 | 18.10 | 18.10 | 48.1 |
 | 128K / 16K | 131110 | 21731 | 21699 | 21900 | 19.83 | 19.83 | 47.3 |
 
+## Concurrency (`--max-num-seqs 8`)
+
+`vllm bench serve` on super20 (random dataset, `--ignore-eos`, prod 512K config, 8-seq bucket
+file). Prefills stay single-request (`VLLM_PROMPT_BS_BUCKET_MAX=1`), decodes batch up to 8.
+
+| workload | concurrency | TTFT mean (ms) | TPOT mean (ms) | aggregate output tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| 8K in / 1K out | 1 | 1202 | 17.56 | 53.4 |
+| 8K in / 1K out | 8 | 6119 | 44.86 | **157.2** |
+| 32K in / 128 out (cold) | 8 | 23229 | 163.67 | 23.0 (peak 189.0) |
+| 32K in / 128 out (prefix-cache hit) | 8 | 1387 | 44.05 | **139.0** |
+
+- Concurrency 8 raises aggregate decode throughput ~3x at 8K context and ~2.6x at 32K
+  (prefix-cache hit isolate); single-request TPOT is unchanged (17.56 vs 17.57 ms).
+- Cold 32K x 8 is prefill-bound: 8 prefills serialize at 8K chunks (~23 s mean TTFT), and decode
+  steps interleave with prefill chunks (ITL spikes ~1 s during those steps).
+- KV is shared: `4851 blocks = 619,392 tokens` across concurrent sequences (e.g. 8 x ~77K, 4 x
+  ~155K, 2 x ~310K, or 1 x 512K). No 8 x 512K — 8 x 4096 blocks would need 6.7x the pool.
+- Decode graphs use the **longest per-row block count** quantised to the decode bucket ladder
+  (`_v41_decode_row_block_ladder`) for the block-table and indexer widths; the bucket's block
+  dimension itself is the batch sum under non-contiguous paged attention, and using it directly
+  would inflate the compiled indexer width by the batch size at bs > 1.
+
 ## Accuracy
 
 | eval | result | note |
 | --- | ---: | --- |
 | GSM8K full 1319 (5-shot, greedy, flexible-extract, BF16 SWA KV) | **1230/1319 = 93.25%** | offline harness, final code |
 | GSM8K full 1319 (FP8 SWA KV, current default) | **1233/1319 = 93.48%** | 22 lost / 25 gained vs BF16 SWA (batch noise); no regression |
+| GSM8K full 1319 (max_num_seqs=8 + 8-seq bucket file + 512K config) | **1228/1319 = 93.10%** | 24 lost / 19 gained vs 1233 run (batch noise); no regression |
 | pre-optimization baseline (same harness) | 1228/1319 = 93.10% | no regression |
 | GSM8K first-256 subsets | 236–243 / 256 | batched eval is noisy: ±4 run-to-run |
 
@@ -119,12 +143,14 @@ chart: `docs/design/bench_vllm/vllm_bench_ttft_tpot.svg`; prompt tokens include 
   a compiled frame is shared between prefill and decode shapes, so skipping guard evaluation
   can select the wrong compiled graph and silently corrupt the output (observed as garbled /
   empty replies). Keep `VLLM_FULL_WARMUP=false`.
-- `--max-num-seqs 1`: the codex bucket file is batch-1, so concurrent requests are serialized.
+- `--max-num-seqs 8`: decodes batch up to 8 (bs 1/2/4/8 buckets) but prefills are still
+  single-request (`VLLM_PROMPT_BS_BUCKET_MAX=1`), so concurrent prefills serialize and decode
+  steps interleave with prefill chunks. KV blocks are shared across sequences (619,392 tokens).
 - `GC_KERNEL_PATH` must be exported inside `bash -lc` and keep the stock
   `/usr/lib/habanalabs/libtpc_kernels.so` as the second entry.
 - TPC kernels require the compiled kernel DB + PT2 libraries; when missing, the code falls
   back to the torch path (and performance returns to the TPC-off numbers).
-- Numbers above are single-request decode; multi-request batching is not tuned.
+- Numbers above are single-request decode except the concurrency table.
 
 ## Reproduce
 
