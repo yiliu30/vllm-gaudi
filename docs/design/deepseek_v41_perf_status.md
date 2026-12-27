@@ -21,38 +21,32 @@ Last updated: 2026-12-27 (production deployment).
 
 | item | value |
 | --- | --- |
-| `--max-model-len` (served, validated) | **131072** (128K tokens) |
+| `--max-model-len` (default served) | **131072** (128K tokens) |
+| `--max-model-len` (512K config, `serve ... --512k`) | **524288** (512K tokens) |
 | prompt chunking | `--max-num-batched-tokens 8192` (chunked prefill, 8K chunks) |
-| prompt bucket file | `(1, [128, 512, 2048, 8192], [0, 8, 62, 244, 576, 1024])` blocks |
-| decode bucket file | `(1, 1, [8, 64, 256, 576, 1024])` blocks (= up to 131072 tokens) |
-| KV capacity at `--gpu-memory-utilization 0.5` | 1955 blocks x 128 = **250,240 tokens** |
+| prompt bucket file | `(1, [128, 512, 2048, 8192], [0, 8, 62, 244, 576, 1024, 2048, 4096])` blocks |
+| decode bucket file | `(1, 1, [8, 64, 256, 576, 1024, 2048, 4096])` blocks (= up to 524288 tokens) |
+| KV per block (SWA FP8) | **3.125 MiB** (was 5.625 MiB with BF16 SWA) |
+| KV capacity at `--gpu-memory-utilization 0.7` | 4856 blocks x 128 = **621,568 tokens** |
+| KV capacity at `--gpu-memory-utilization 0.5` | ~3390 blocks x 128 = ~434,000 tokens |
 | model positional limit | `max_position_embeddings = 1,048,576` (YaRN x16, original 65,536) |
 | concurrency | `--max-num-seqs 1` (batch-1 buckets; requests serialize) |
 
-Notes: 128K is the configured and validated serving limit; the KV cache reserved at
-0.5 utilization has headroom to ~250K tokens, but raising `--max-model-len` further also
-requires extending the bucket file (context-block buckets) and re-running warmup.
+**512K support (enabled by the FP8 SWA KV cache)**: the SWA KV cache (40 layers, 89% of KV
+bytes) is stored in `float8_e4m3fn` (`VLLM_HPU_DSV41_SWA_FP8`, default on; the values are
+already FP8-round-tripped, 99.7% bit-exact through the e4m3 cast). KV per block drops from
+5.625 to 3.125 MiB, so `--max-model-len 524288` (4096 blocks = 12.5 GiB) fits:
+`tpc_kernels/serve_deepseek_v41_gaudi3.sh --512k` sets `MAX_MODEL_LEN=524288`,
+`GPU_MEMORY_UTILIZATION=0.7`. Verified 2026-12-27: a 485,006-token prompt answered
+correctly (`17*23 -> 391`); prefix-cache hit on the same prompt re-served in 1.8 s;
+cold 485K prefill TTFT ~171 s; decode at 485K ~50 ms/token.
 
-### Context ceiling (measured, 2026-12-27)
+### Context ceiling notes (measured 2026-12-27, before the FP8 SWA change)
 
-`--max-model-len 524288` (512K) fails at KV-cache allocation on 8x Gaudi 3:
-
-```
-ValueError: To serve at least one request with the model's max seq len (524288),
-(22.5 GiB KV cache is needed, which is larger than the available KV cache memory
-(10.51 GiB). ... the estimated maximum model length is 244864.
-```
-
-- HPU KV budget = `free_after_profiling x gpu_memory_utilization x (1 - VLLM_GRAPH_RESERVED_MEM)`
-  with `free_after_profiling ~= 23.4 GiB` (weights ~102.5 GB/rank: FP8 experts 66.8 GB +
-  MXFP4 N256 35.7 GB), `VLLM_GRAPH_RESERVED_MEM=0.1`.
-- At `--gpu-memory-utilization 0.5`: 10.51 GiB KV -> max ~244,864 tokens.
-- `524288` needs 22.5 GiB; even `--gpu-memory-utilization 1.0` yields only ~21.0 GiB
-  (~490K tokens), so **512K does not fit** on this node with the current weight footprint.
-- The model itself allows 1,048,576 positions (YaRN x16); the limit is memory + buckets
-  (the bucket file only covers context blocks up to 1024 = 131072 tokens).
-- To reach 512K: free ~2-4 GiB (e.g. drop the FP8 expert copies used for prefill, or reduce
-  `VLLM_GRAPH_RESERVED_MEM`), extend the prompt/decode context buckets, and re-validate.
+With a BF16 SWA KV cache, `--max-model-len 524288` failed at KV allocation
+(22.5 GiB KV needed vs 10.51 GiB available at util 0.5; estimated max 244,864 tokens;
+even util 1.0 left no warmup headroom). Storing the SWA cache in FP8 halves the KV
+footprint and makes 512K fit (see above: 4856 blocks at util 0.7 = 621K tokens).
 
 ## Decode performance (single request, greedy, final configuration)
 

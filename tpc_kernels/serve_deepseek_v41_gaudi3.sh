@@ -7,9 +7,12 @@
 #   -> ~16.8 ms/token decode (59.7 tok/s) at 8-10K ctx, GSM8K full 1230/1319.
 #
 # Usage (inside the Habana container, from the vllm-gaudi checkout):
-#   tpc_kernels/serve_deepseek_v41_gaudi3.sh [--build] [extra vllm serve args...]
+#   tpc_kernels/serve_deepseek_v41_gaudi3.sh [--build] [--512k] [extra vllm serve args...]
 #
 #   --build   build the TPC kernel DB + PT2 op libraries first (build_tpc.sh)
+#   --512k    enable the 512K context configuration (MAX_MODEL_LEN=524288,
+#             GPU_MEMORY_UTILIZATION=0.7); requires the FP8 SWA KV cache
+#             (VLLM_HPU_DSV41_SWA_FP8, default on)
 #
 # Environment overrides: MODEL (default /ckpt), SERVED_NAME, HOST, PORT,
 #   MAX_MODEL_LEN (131072), MAX_NUM_SEQS (1), MAX_NUM_BATCHED_TOKENS (8192),
@@ -23,6 +26,12 @@ REPO_ROOT="$(cd "$HERE/.." && pwd)"
 if [[ "${1:-}" == "--build" ]]; then
     shift
     bash "$HERE/build_tpc.sh"
+fi
+
+if [[ "${1:-}" == "--512k" ]]; then
+    shift
+    MAX_MODEL_LEN="${MAX_MODEL_LEN:-524288}"
+    GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.7}"
 fi
 
 MODEL="${MODEL:-/ckpt}"

@@ -204,6 +204,11 @@ missing (`GC_KERNEL_PATH` must include `<tpc_db>:/usr/lib/habanalabs/libtpc_kern
   activation quantisation.
 - Collectives: fp32 (MoE) decode all-reduce uses `all_gather_into_tensor` + fp32 sum; bf16
   decode all-reduce calls `_c10d_functional.all_reduce` + `wait_tensor` without an extra copy.
+- SWA KV cache in FP8: the 40 per-layer SWA caches (89% of KV bytes) are stored in
+  `float8_e4m3fn` (`VLLM_HPU_DSV41_SWA_FP8`, default on) because the values are already
+  FP8-round-tripped after `quant_roundtrip`; this halves SWA KV (5.625 -> 3.125 MiB per
+  128-token block) and enables `--max-model-len 524288` (512K). The decode window gather
+  uses `torch.index_select` on the fp8 cache (advanced indexing is ~5x slower for fp8).
 - Compiled glue: the per-token decode state preparation (slot/window mapping, rope gather) and
   the Engram tensor path are compiled with `torch.compile(backend="hpu_backend")`.
 

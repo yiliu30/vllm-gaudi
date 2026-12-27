@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 from typing import Optional
 
@@ -33,6 +34,19 @@ from .linear import HpuV41Linear, HpuV41RMSNorm
 from .ops import apply_rope_tail, fake_fp4, fake_fp8, tp_all_reduce_fast
 
 SWA_WINDOW = 128
+
+_SWA_FP8_ENV = "VLLM_HPU_DSV41_SWA_FP8"
+
+
+def _swa_fp8_enabled() -> bool:
+    """Store the SWA KV cache in float8_e4m3fn (halves SWA KV memory)."""
+    return os.environ.get(_SWA_FP8_ENV, "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
 
 _TPC_ROPE_MAX_TOKENS = 64
 _TPC_PHASE_ATTRS = {True: "_dsv41_tpc_phase_comp", False: "_dsv41_tpc_phase_plain"}
@@ -99,10 +113,17 @@ class HpuV41KVBackend(AttentionBackend):
 
 
 class HpuV41AttentionCache(nn.Module, AttentionLayerBase):
-    def __init__(self, head_dim: int, prefix: str, vllm_config) -> None:
+    def __init__(
+        self,
+        head_dim: int,
+        prefix: str,
+        vllm_config,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
         super().__init__()
         self.prefix = prefix
         self.head_dim = int(head_dim)
+        self.dtype = dtype
         self.kv_cache: Optional[torch.Tensor] = None
         ctx = vllm_config.compilation_config.static_forward_context
         if prefix in ctx:
@@ -124,7 +145,7 @@ class HpuV41AttentionCache(nn.Module, AttentionLayerBase):
             num_kv_heads=1,
             max_tp_shards=1,
             head_size=self.head_dim,
-            dtype=torch.bfloat16,
+            dtype=self.dtype,
             tokens_per_state=1,
         )
         return FullAttentionManager.layer_config(spec)
@@ -223,7 +244,12 @@ def _attend_prefill(
             q_t = q[gstart:gstop]
             swa_slots_t = state.win_slots[gstart:gstop]
             swa_valid = swa_slots_t >= 0
-            swa_keys = swa_cache[swa_slots_t.clamp_min(0)]
+            swa_idx = swa_slots_t.clamp_min(0)
+            swa_keys = torch.index_select(swa_cache, 0, swa_idx.reshape(-1)).reshape(
+                *swa_idx.shape, swa_cache.shape[-1]
+            )
+            if swa_keys.dtype != torch.bfloat16:
+                swa_keys = swa_keys.to(torch.bfloat16)
             if compressed:
                 cslot = state.topk[gstart:gstop]
                 cvalid = cslot >= 0
@@ -324,8 +350,9 @@ class HpuDeepseekV41Attention(nn.Module, AttentionLayerBase):
         self._static_forward_context = ctx
         self.kv_cache: Optional[torch.Tensor] = None
 
+        swa_cache_dtype = torch.float8_e4m3fn if _swa_fp8_enabled() else torch.bfloat16
         self.swa_cache_layer = HpuV41AttentionCache(
-            self.head_dim, f"{prefix}.swa_cache", vllm_config
+            self.head_dim, f"{prefix}.swa_cache", vllm_config, dtype=swa_cache_dtype
         )
 
         self.compressor = None
@@ -530,6 +557,8 @@ class HpuDeepseekV41Attention(nn.Module, AttentionLayerBase):
         write_valid = state.valid & (state.swa_slots >= 0)
         pad_slot = swa_cache.shape[0] - BLOCK_SIZE
         write_idx = torch.where(write_valid, state.swa_slots, torch.full_like(state.swa_slots, pad_slot))
+        if swa_cache.dtype != kv_swa.dtype:
+            kv_swa = kv_swa.to(swa_cache.dtype)
         swa_cache.index_copy_(0, write_idx, kv_swa)
 
         if self.compressor is not None and not skip_compressor:
@@ -555,7 +584,12 @@ class HpuDeepseekV41Attention(nn.Module, AttentionLayerBase):
             q_t = q
             swa_slots_t = state.win_slots
             swa_valid = swa_slots_t >= 0
-            swa_keys = swa_cache[swa_slots_t.clamp_min(0)]
+            swa_idx = swa_slots_t.clamp_min(0)
+            swa_keys = torch.index_select(swa_cache, 0, swa_idx.reshape(-1)).reshape(
+                *swa_idx.shape, swa_cache.shape[-1]
+            )
+            if swa_keys.dtype != torch.bfloat16:
+                swa_keys = swa_keys.to(torch.bfloat16)
             if compressed:
                 cslot = state.topk
                 cvalid = cslot >= 0

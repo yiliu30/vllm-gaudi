@@ -1,5 +1,7 @@
 # Codex/Responses serving buckets.
 # Prompt: (batch_size, query_len, context_blocks)
-(1, [128, 512, 2048, 8192], [0, 8, 62, 244, 576, 1024])
+# Bits beyond the current max_model_len are filtered out by the bucketing manager,
+# so the same file serves 128K (ctx<=1024) and 512K (ctx<=4096) configurations.
+(1, [128, 512, 2048, 8192], [0, 8, 62, 244, 576, 1024, 2048, 4096])
 # Decode: (batch_size, 1, context_blocks)
-(1, 1, [8, 64, 256, 576, 1024])
+(1, 1, [8, 64, 256, 576, 1024, 2048, 4096])

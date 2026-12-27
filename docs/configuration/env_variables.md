@@ -254,6 +254,7 @@ These flags apply only to the HPU `DeepseekV41ForCausalLM` partition (see
 | `VLLM_HPU_DSV41_COMPILE_PREP` | Compiles the per-token decode state preparation (slot/window mapping, rope gather) (`1` default). | `1` |
 | `VLLM_HPU_DSV41_COMPILE_ENGRAM` | Compiles the Engram tensor path for small token counts (`1` default). | `1` |
 | `VLLM_HPU_DSV41_INDEXER_FP32_WIDTH` | Context width up to which the indexer computes scores in fp32. | `8192` |
+| `VLLM_HPU_DSV41_SWA_FP8` | Stores the SWA KV cache in `float8_e4m3fn` (halves SWA KV memory; enables 512K context). `1` default, `0` keeps BF16. | `1` |
 
 !!! note
     The `VLLM_HPU_DSV41_TPC_*` / `VLLM_HPU_DSV4_TPC_*` switches require `GC_KERNEL_PATH` to contain
