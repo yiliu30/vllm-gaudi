@@ -84,6 +84,15 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
     window_block_list: Optional[torch.Tensor] = None
     image_seg_ids: Optional[torch.Tensor] = None
     indexer_block_index: Optional[torch.Tensor] = None
+    # DeepSeek-V4.1 model-specific state (see models/deepseek_v41).
+    v41_block_table: Optional[torch.Tensor] = None
+    v41_context_lens: Optional[torch.Tensor] = None
+    v41_query_lens: Optional[torch.Tensor] = None
+    v41_req_slots: Optional[torch.Tensor] = None
+    v41_ngram_ids: Optional[torch.Tensor] = None
+    v41_query_lens_cpu: Optional[list[int]] = None
+    v41_context_lens_cpu: Optional[list[int]] = None
+    v41_allow_replay: Optional[bool] = None
 
     def seq_len(self):
         return self.slot_mapping.size(-1)
@@ -112,7 +121,15 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
                               mamba_chunks_to_block_mapping=None,
                               seqlens_offsets_for_blocks=None,
                               window_block_list=None,
-                              image_seg_ids=None):
+                              image_seg_ids=None,
+                              v41_block_table=None,
+                              v41_context_lens=None,
+                              v41_query_lens=None,
+                              v41_req_slots=None,
+                              v41_ngram_ids=None,
+                              v41_query_lens_cpu=None,
+                              v41_context_lens_cpu=None,
+                              v41_allow_replay=None):
         return cls(is_prompt=True,
                    block_list=block_list,
                    block_mapping=None,
@@ -137,7 +154,15 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
                    mamba_chunks_to_block_mapping=mamba_chunks_to_block_mapping,
                    seqlens_offsets_for_blocks=seqlens_offsets_for_blocks,
                    window_block_list=window_block_list,
-                   image_seg_ids=image_seg_ids)
+                   image_seg_ids=image_seg_ids,
+                   v41_block_table=v41_block_table,
+                   v41_context_lens=v41_context_lens,
+                   v41_query_lens=v41_query_lens,
+                   v41_req_slots=v41_req_slots,
+                   v41_ngram_ids=v41_ngram_ids,
+                   v41_query_lens_cpu=v41_query_lens_cpu,
+                   v41_context_lens_cpu=v41_context_lens_cpu,
+                   v41_allow_replay=v41_allow_replay)
 
     @classmethod
     def make_decode_metadata(cls,
@@ -160,7 +185,14 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
                              indexer_block_index=None,
                              mamba_spec_load_indices=None,
                              mamba_spec_store_indices=None,
-                             mamba_spec_conv_offsets=None):
+                             mamba_spec_conv_offsets=None,
+                             v41_block_table=None,
+                             v41_context_lens=None,
+                             v41_query_lens=None,
+                             v41_req_slots=None,
+                             v41_ngram_ids=None,
+                             v41_query_lens_cpu=None,
+                             v41_context_lens_cpu=None):
         return cls(is_prompt=False,
                    block_mapping=None,
                    alibi_blocks=None,
@@ -187,4 +219,11 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
                    indexer_block_index=indexer_block_index,
                    mamba_spec_load_indices=mamba_spec_load_indices,
                    mamba_spec_store_indices=mamba_spec_store_indices,
-                   mamba_spec_conv_offsets=mamba_spec_conv_offsets)
+                   mamba_spec_conv_offsets=mamba_spec_conv_offsets,
+                   v41_block_table=v41_block_table,
+                   v41_context_lens=v41_context_lens,
+                   v41_query_lens=v41_query_lens,
+                   v41_req_slots=v41_req_slots,
+                   v41_ngram_ids=v41_ngram_ids,
+                   v41_query_lens_cpu=v41_query_lens_cpu,
+                   v41_context_lens_cpu=v41_context_lens_cpu)

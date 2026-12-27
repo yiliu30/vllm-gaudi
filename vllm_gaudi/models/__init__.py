@@ -56,6 +56,13 @@ def register_model():
 
     import vllm_gaudi.models.deepseek_v2  # noqa: F401
 
+    # DeepSeek-V4.1-Flash HPU partition (text-only). Lazy "module:class" string
+    # so the model-inspection subprocess does not import the HPU model code.
+    ModelRegistry.register_model(
+        "DeepseekV41ForCausalLM",
+        "vllm_gaudi.models.deepseek_v41:HpuDeepseekV41ForCausalLM",
+    )
+
     from vllm_gaudi.models.deepseek_ocr import HpuDeepseekOCRForCausalLM  # noqa: F401
     ModelRegistry.register_model("DeepseekOCRForCausalLM", "vllm_gaudi.models.deepseek_ocr:HpuDeepseekOCRForCausalLM")
 

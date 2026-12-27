@@ -232,3 +232,32 @@ full K/V and the results simply concatenate; the output is unchanged apart from 
 !!! note
     This is independent of `VLLM_HPU_FSDPA_SLICE_ENABLED` and works with any bucketing strategy.
     When enabled, shapes whose bias already fits below the limit take the untiled path unchanged.
+
+## DeepSeek-V4.1 Specific Parameters
+
+These flags apply only to the HPU `DeepseekV41ForCausalLM` partition (see
+`docs/design/deepseek_v41_hpu.md`). They are intended for debugging and performance comparison.
+
+| Parameter name | Description | Default value |
+| --- | --- | --- |
+| `VLLM_HPU_DSV41_MOE_NATIVE` | `auto` uses native fused HPU MoE while compiling, and grouped/reference paths in eager mode; `1`/`true` forces native fused MoE; `0`/`false` forces the per-expert reference path. | `auto` |
+| `VLLM_HPU_DSV41_DENSE_FP8` | `1` keeps block-FP8 dense/attention weights in per-row FP8 for HPU GEMM; `0` dequantizes them to BF16 for reference runs. | `1` |
+| `VLLM_HPU_DSV41_MOE_N256` | Decode path for the routed experts using the MXFP4 N256 TPC ops (`1`/`auto` default when the ops are present, `0` disables). | `auto` |
+| `VLLM_HPU_DSV4_TPC_SINKHORN` | Uses the TPC Sinkhorn kernel for `hc == 4` mHC gates (`1` default, `0` uses the Python loop). | `1` |
+| `VLLM_HPU_DSV4_TPC_OP_LIBRARY` | PT2 op library providing the TPC Sinkhorn op. | `/work/build_tpc/hpu_dsv4_sinkhorn_pt2.so` |
+| `VLLM_HPU_DSV41_TPC_ATTN` | Uses the TPC attention ops (attention_norm, kv_norm_rope, quant_roundtrip, rope, rope_inverse, fp4_roundtrip) on decode (`1` default). | `1` |
+| `VLLM_HPU_DSV41_TPC_ATTN_LIBRARY` | PT2 op library providing the attention TPC ops. | `/work/build_tpc/hpu_dsv41_attn_pt2.so` |
+| `VLLM_HPU_DSV41_TPC_MOE_LIBRARY` | PT2 op library providing the N256 expert TPC ops. | `/work/build_tpc/hpu_dsv41_moe_pt2.so` |
+| `VLLM_HPU_DSV41_TPC_MHC` | Uses the fused decode mHC TPC kernels (GEMV+RRMS, gates, post+collapse) (`1` default). | `1` |
+| `VLLM_HPU_DSV41_TPC_MHC_LIBRARIES` | Colon-separated PT2 op libraries for the mHC TPC kernels. | `/work/build_tpc/hpu_dsv41_mhc_pt2.so:/work/build_tpc/hpu_dsv41_control_pt2.so` |
+| `VLLM_HPU_DSV41_TP_ALLGATHER` | Uses all-gather + fp32 sum for the fp32 (MoE) decode tensor-parallel reduction (`1` default); other dtypes keep `_c10d_functional.all_reduce`. | `1` |
+| `VLLM_HPU_DSV41_COMPILE_PREP` | Compiles the per-token decode state preparation (slot/window mapping, rope gather) (`1` default). | `1` |
+| `VLLM_HPU_DSV41_COMPILE_ENGRAM` | Compiles the Engram tensor path for small token counts (`1` default). | `1` |
+| `VLLM_HPU_DSV41_INDEXER_FP32_WIDTH` | Context width up to which the indexer computes scores in fp32. | `8192` |
+
+!!! note
+    The `VLLM_HPU_DSV41_TPC_*` / `VLLM_HPU_DSV4_TPC_*` switches require `GC_KERNEL_PATH` to contain
+    the compiled TPC kernel DB (for example
+    `/work/build_tpc/libdeepseek_v4_gaudi2_kernels.so:/usr/lib/habanalabs/libtpc_kernels.so`, with
+    the stock DB kept as the second entry) plus the matching PT2 op library. When the kernel DB or
+    library is missing the code silently falls back to the torch implementations.

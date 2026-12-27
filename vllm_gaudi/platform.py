@@ -130,7 +130,8 @@ class HpuPlatform(Platform):
         "RAY_EXPERIMENTAL_NOSET_HABANA_VISIBLE_MODULES",
     ])
     supported_quantization: list[str] = [
-        "compressed-tensors", "fp8", "inc", "awq_hpu", "gptq_hpu", "modelopt", "gpt_oss_mxfp4", "mxfp4"
+        "compressed-tensors", "fp8", "inc", "awq_hpu", "gptq_hpu", "modelopt", "gpt_oss_mxfp4", "mxfp4",
+        "deepseek_v4_fp8"
     ]
     simple_compile_backend = "hpu_backend"
     additional_env_vars = [k for k, v in os.environ.items() if retain_envs(k)]
