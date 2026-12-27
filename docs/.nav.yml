@@ -45,6 +45,7 @@ nav:
   - Design:
     - design/single_process_model_swap_arch_overview.md
     - design/deepseek_v41_hpu.md
+    - design/deepseek_v41_perf_status.md
   - Developer Guides:
     - dev_guide/plugin_system.md
     - dev_guide/ci-failures.md

@@ -1,0 +1,104 @@
+# DeepSeek V4.1 Flash on Gaudi 3 — performance status
+
+Standalone status sheet for the HPU `DeepseekV41ForCausalLM` partition on 8x Gaudi 3.
+Last updated: 2026-12-27 (production deployment).
+
+## Deployment summary
+
+| item | value |
+| --- | --- |
+| Hardware | 8x Intel Gaudi 3, single node, TP=8 + EP=8 |
+| Server | `sc09dell02-g3`, container `vgdev`, `vllm serve` (vLLM v1 + vllm-gaudi) |
+| Branch | `yiliu30/vllm-gaudi` → `deepseek-v41-gaudi3-tpc-opt` |
+| Launch | `tpc_kernels/serve_deepseek_v41_gaudi3.sh` (see `tpc_kernels/README.md`) |
+| Execution | `PT_HPU_LAZY_MODE=0`, static-shape torch.compile regions (`VLLM_T_COMPILE_DYNAMIC_SHAPES=0`) |
+| Weights | dense attention/MLP BF16 (`VLLM_HPU_DSV41_DENSE_FP8=0`), routed experts MXFP4 via N256 TPC ops |
+| Speculative decoding | none (no MTP / DSpark) |
+| TPC kernels | 250 kernels (1Cat-vLLM-Gaudi, `tpc-clang -march=gaudi3`) + 5 PT2 op libs |
+| Collectives | TP=8 all-reduce; fp32 (MoE) via all-gather + fp32 sum; bf16 via functional all-reduce |
+
+## Supported model length
+
+| item | value |
+| --- | --- |
+| `--max-model-len` (served, validated) | **131072** (128K tokens) |
+| prompt chunking | `--max-num-batched-tokens 8192` (chunked prefill, 8K chunks) |
+| prompt bucket file | `(1, [128, 512, 2048, 8192], [0, 8, 62, 244, 576, 1024])` blocks |
+| decode bucket file | `(1, 1, [8, 64, 256, 576, 1024])` blocks (= up to 131072 tokens) |
+| KV capacity at `--gpu-memory-utilization 0.5` | 1955 blocks x 128 = **250,240 tokens** |
+| model positional limit | `max_position_embeddings = 1,048,576` (YaRN x16, original 65,536) |
+| concurrency | `--max-num-seqs 1` (batch-1 buckets; requests serialize) |
+
+Notes: 128K is the configured and validated serving limit; the KV cache reserved at
+0.5 utilization has headroom to ~250K tokens, but raising `--max-model-len` further also
+requires extending the bucket file (context-block buckets) and re-running warmup.
+
+## Decode performance (single request, greedy, final configuration)
+
+| context (tokens) | ms/token | tok/s | source |
+| ---: | ---: | ---: | --- |
+| 8192 | 17.31 | 57.8 | `bench_decode_full.py` (super20) |
+| 10240 | 17.28 | 57.9 | `bench_decode_full.py` (super20) |
+| 8047 | 16.84 | 59.4 | prod server, HTTP streaming |
+| 32047 | 17.18 | 58.2 | prod server, HTTP streaming |
+| 64047 | 17.23 | 58.0 | prod server, HTTP streaming |
+| 120047 | 19.46 | 51.4 | prod server, HTTP streaming |
+
+- Speed-up vs the TPC-off baseline **31.40 ms/token**: **1.82x** (bench) / **1.87x** (prod 16.8 ms).
+- Speed-up vs the pre-optimization 33.8 ms/token: ~1.96x.
+
+## Prefill (reference, single request)
+
+| workload | latency | note |
+| --- | ---: | --- |
+| prefix-cache hit (8K / 10K prompt) | 0.10 s | bench `P8192_1` 0.107 s, `P10240_1` 0.098 s |
+| fresh 8K prompt | ~11 s | prod HTTP, includes scheduling (single-sequence server) |
+| fresh 16K / 32K / 128K prompt | 2.34 s / 2.26 s / 12.10 s | design-doc prefill set (8K chunks) |
+
+## Accuracy
+
+| eval | result | note |
+| --- | ---: | --- |
+| GSM8K full 1319 (5-shot, greedy, flexible-extract) | **1230/1319 = 93.25%** | offline harness, final code |
+| pre-optimization baseline (same harness) | 1228/1319 = 93.10% | no regression |
+| GSM8K first-256 subsets | 236–243 / 256 | batched eval is noisy: ±4 run-to-run |
+
+## Optimization history (super20, full bucket file, 8K / 10K context)
+
+| stage | 8K ms | 10K ms | tok/s | note |
+| --- | ---: | ---: | ---: | --- |
+| TPC-off baseline (torch path) | 31.40 | 31.39 | 31.9 | |
+| + TPC Sinkhorn / attention ops / N256 experts | 21.48 | 21.56 | 46.4 | |
+| + compiled decode prep + Engram | 20.89 | 20.76 | 48.2 | |
+| + TP collective fast path (fp32 all-gather) * | 17.02 | 17.09 | 58.5 | |
+| + TPC mHC kernels (gemv_rrms + gates) * | 16.09 | 16.12 | 62.0 | |
+| + `mhc_gates_post` collapsed decode * | 15.28 | 15.28 | 65.4 | |
+| **final, guard-skip removed (safe)** | **17.31** | **17.28** | **57.8** | production config |
+
+\* measured with `VLLM_FULL_WARMUP=true` (`skip_guard_eval_unsafe`), which is **not safe**
+(see caveats) — the ~2 ms difference to the final row is the guard-skip effect.
+
+## Caveats
+
+- **Do not set `VLLM_FULL_WARMUP=true`.** It enables `torch.compiler.set_stance(skip_guard_eval_unsafe=True)`;
+  a compiled frame is shared between prefill and decode shapes, so skipping guard evaluation
+  can select the wrong compiled graph and silently corrupt the output (observed as garbled /
+  empty replies). Keep `VLLM_FULL_WARMUP=false`.
+- `--max-num-seqs 1`: the codex bucket file is batch-1, so concurrent requests are serialized.
+- `GC_KERNEL_PATH` must be exported inside `bash -lc` and keep the stock
+  `/usr/lib/habanalabs/libtpc_kernels.so` as the second entry.
+- TPC kernels require the compiled kernel DB + PT2 libraries; when missing, the code falls
+  back to the torch path (and performance returns to the TPC-off numbers).
+- Numbers above are single-request decode; multi-request batching is not tuned.
+
+## Reproduce
+
+```bash
+# inside the Habana container, from the vllm-gaudi checkout
+tpc_kernels/serve_deepseek_v41_gaudi3.sh --build     # build TPC artifacts + serve
+# or, once the TPC artifacts exist in $DSV41_TPC_BUILD_DIR:
+tpc_kernels/serve_deepseek_v41_gaudi3.sh
+```
+
+Benchmark: `bench_decode_full.py` (super20: `python3 /work/bench_decode_full.py`).
+Design background: `docs/design/deepseek_v41_hpu.md`; kernel details: `tpc_kernels/README.md`.
