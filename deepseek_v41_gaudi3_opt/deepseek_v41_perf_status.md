@@ -154,6 +154,7 @@ file). Prefills stay single-request (`VLLM_PROMPT_BS_BUCKET_MAX=1`), decodes bat
 | pre-optimization baseline (same harness) | 1228/1319 = 93.10% | no regression |
 | GSM8K first-256 subsets | 236–243 / 256 | batched eval is noisy: ±4 run-to-run |
 | GSM8K first-256 (1214, P0 patches, max_num_seqs 8) | **243/256 = 94.9%** | same sample file; top of historical range, no regression |
+| GSM8K full 1319 (1214, P0 patches, max_num_seqs 8, 128K cfg) | **1253/1319 = 95.00%** | `offline_gsm8k_eval.py`, same sample file (`/work/diag/p0_gsm8k_full.json`); above 1017 baselines (1228–1233/1319 = 93.1–93.5%), no regression |
 
 ## Optimization history (super20, full bucket file, 8K / 10K context)
 
