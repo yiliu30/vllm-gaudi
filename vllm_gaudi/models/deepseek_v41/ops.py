@@ -64,12 +64,12 @@ def tp_all_reduce_fast(x: torch.Tensor, world: int) -> torch.Tensor:
         "off",
         "",
     )
-    if x.device.type != "hpu" or x.dim() < 1 or x.shape[0] != 1 or world < 2:
+    if x.device.type != "hpu" or x.dim() < 1 or world < 2:
         return tensor_model_parallel_all_reduce(x)
     group_name = _tp_group_name()
     if group_name is None:
         return tensor_model_parallel_all_reduce(x)
-    if allgather_enabled and x.dtype == torch.float32:
+    if allgather_enabled and x.dtype == torch.float32 and x.shape[0] == 1:
         flat = x.reshape(1, -1).contiguous()
         gathered = torch.ops._c10d_functional.all_gather_into_tensor(flat, world, group_name)
         gathered = torch.ops._c10d_functional.wait_tensor(gathered)

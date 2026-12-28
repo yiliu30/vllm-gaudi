@@ -599,7 +599,10 @@ class HpuDeepseekV41Attention(nn.Module, AttentionLayerBase):
             else:
                 keys = swa_keys
                 vmask = swa_valid
-            o = _attend_fast(q_t, keys, vmask, self.attn_sink, self.scale)
+            if self._fsdpa:
+                o = _attend_fsdpa(q_t, keys, vmask, self.attn_sink, self.scale)
+            else:
+                o = _attend_fast(q_t, keys, vmask, self.attn_sink, self.scale)
         else:
             tile_q = 1024 if not compressed else 512
             o = _attend_prefill(

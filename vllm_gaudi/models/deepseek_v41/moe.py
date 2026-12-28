@@ -32,6 +32,32 @@ _DEFAULT_TPC_MOE_OP_LIBRARY = "/work/build_tpc/hpu_dsv41_moe_pt2.so"
 _TPC_KERNEL_DB_NAME = "libdeepseek_v4_gaudi2_kernels.so"
 _NATIVE_MOE_CHUNK_SIZE = int(os.environ.get("VLLM_HPU_DSV41_MOE_CHUNK", "128"))
 _N256_AVAILABLE: bool | None = None
+_ROUTER_OP_NAME = "custom_deepseek_v41_router_logits_top6_gaudi2"
+_ROUTER_OP = None
+_ROUTER_OP_CHECKED = False
+
+
+def _router_op():
+    """Fused TPC router (sqrt-softplus + bias top-6 + normalize * 1.5), or None."""
+    global _ROUTER_OP, _ROUTER_OP_CHECKED
+    if _ROUTER_OP_CHECKED:
+        return _ROUTER_OP
+    _ROUTER_OP_CHECKED = True
+    try:
+        library = os.environ.get(_TPC_MOE_OP_LIBRARY_ENV, _DEFAULT_TPC_MOE_OP_LIBRARY)
+        if (
+            library
+            and os.path.isfile(library)
+            and _TPC_KERNEL_DB_NAME in os.environ.get("GC_KERNEL_PATH", "")
+        ):
+            import habana_frameworks.torch  # noqa: F401
+            if torch.hpu.is_available():
+                torch.ops.load_library(library)
+        op = getattr(torch.ops.custom_op, _ROUTER_OP_NAME, None)
+        _ROUTER_OP = op if callable(op) else None
+    except Exception:
+        _ROUTER_OP = None
+    return _ROUTER_OP
 
 
 def _n256_available() -> bool:
@@ -611,11 +637,28 @@ class HpuV41MoE(nn.Module):
         x2 = x.reshape(-1, self.hidden_size)
 
         logits = F.linear(x2, self.gate_weight).float()
-        scores = F.softplus(logits).sqrt()
-        selection = scores + self.gate_bias
-        indices = selection.topk(self.top_k, dim=-1).indices
-        weights = scores.gather(1, indices)
-        weights = weights / (weights.sum(-1, keepdim=True) + 1e-20) * self.routed_scaling_factor
+        router_op = _router_op()
+        if (
+            router_op is not None
+            and self.n_routed_experts == 384
+            and self.top_k == 6
+            and abs(self.routed_scaling_factor - 1.5) < 1e-6
+            and x.device.type == "hpu"
+        ):
+            mask = torch.zeros(logits.shape[0], dtype=torch.bool, device=logits.device)
+            ids, weights = router_op(
+                logits.contiguous(),
+                self.gate_bias.contiguous(),
+                self.gate_bias_vl.contiguous(),
+                mask,
+            )
+            indices = ids.to(torch.int64)
+        else:
+            scores = F.softplus(logits).sqrt()
+            selection = scores + self.gate_bias
+            indices = selection.topk(self.top_k, dim=-1).indices
+            weights = scores.gather(1, indices)
+            weights = weights / (weights.sum(-1, keepdim=True) + 1e-20) * self.routed_scaling_factor
 
         native_mode = os.environ.get("VLLM_HPU_DSV41_MOE_NATIVE", "auto").strip().lower()
         if native_mode in ("0", "false", "no"):
