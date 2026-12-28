@@ -653,8 +653,11 @@ class HpuDeepseekV41Attention(nn.Module, AttentionLayerBase):
             )
         else:
             o = apply_rope_tail(o, layer_cos, layer_sin, inverse=True)
-        o_g = o.reshape(n_tokens, self.n_local_groups, self.group_dim)
-        z = self.wo_a.forward_grouped(o_g)
+        if self.n_local_groups == 1:
+            z = self.wo_a(o.reshape(n_tokens, self.group_dim))
+        else:
+            o_g = o.reshape(n_tokens, self.n_local_groups, self.group_dim)
+            z = self.wo_a.forward_grouped(o_g)
         out = self.wo_b(z)
         if self.tp_size > 1:
             out = tp_all_reduce_fast(out, self.tp_size)
