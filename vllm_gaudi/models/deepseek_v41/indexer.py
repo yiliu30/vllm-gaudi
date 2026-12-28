@@ -473,7 +473,7 @@ class HpuV41Indexer(nn.Module):
             ):
                 cand_blocks = state.candidate_blocks[start:stop, : state.candidate_width]
 
-            scores = torch.empty((t, width), dtype=torch.float32, device=device)
+            scores = None
             slot_tile = None
             blk_tile = None
             valid_tile = None
@@ -517,7 +517,13 @@ class HpuV41Indexer(nn.Module):
                 part = torch.relu(part).float()
                 part.mul_(w_tile)
                 part = part.sum(dim=1)
-                scores[:, k0:k1] = part.masked_fill(~valid_col, -math.inf)
+                part = part.masked_fill(~valid_col, -math.inf)
+                if k0 == 0 and k1 == width:
+                    scores = part
+                else:
+                    if scores is None:
+                        scores = torch.empty((t, width), dtype=torch.float32, device=device)
+                    scores[:, k0:k1] = part
 
             if self.is_candidate_source and not bypass_candidates and self.candidate_block_size > 0:
                 cbs = self.candidate_block_size

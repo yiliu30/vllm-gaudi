@@ -605,13 +605,13 @@ class HpuDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 swa_keys = swa_keys.to(torch.bfloat16)
             if compressed:
                 cslot = state.topk
-                cvalid = cslot >= 0
                 comp_keys = None
                 buf = state.comp_keys_buf
                 vmask_buf = state.vmask_buf
                 mask_buf = state.sdpa_mask_buf
                 sdpa_mask = None
                 vmask = None
+                cvalid = None
                 if (
                     buf is not None
                     and buf.dtype == torch.bfloat16
@@ -636,6 +636,7 @@ class HpuDeepseekV41Attention(nn.Module, AttentionLayerBase):
                     # The validity mask (and its bf16 SDPA form) is shared by all
                     # compressed layers of a block; rebuild it at the indexer layer.
                     if self.indexer is not None:
+                        cvalid = cslot >= 0
                         vmask_buf[:, :SWA_WINDOW].copy_(swa_valid)
                         vmask_buf[:, SWA_WINDOW:].copy_(cvalid)
                         mask_buf.copy_(
@@ -651,7 +652,7 @@ class HpuDeepseekV41Attention(nn.Module, AttentionLayerBase):
                     vmask = vmask_buf
                     sdpa_mask = mask_buf
                 if vmask is None:
-                    vmask = torch.cat((swa_valid, cvalid), dim=1)
+                    vmask = torch.cat((swa_valid, cslot >= 0), dim=1)
             else:
                 keys = swa_keys
                 vmask = swa_valid
