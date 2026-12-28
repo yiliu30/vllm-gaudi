@@ -72,10 +72,14 @@ problems with `repetition_penalty=1.1`: Gaudi-1017 5/7 (combined 28/30 = 93.3%),
 ```bash
 cd /home/yiliu7/dsv41-g3
 RESTART=1 CONTAINER=vgdev bash serve_vllm.sh     # stops old server, starts, waits for /v1/models
+# LAN access (prod, 2026-12-28): bind 0.0.0.0 instead of loopback
+RESTART=1 CONTAINER=vgdev BIND_HOST=0.0.0.0 bash serve_vllm.sh
 ```
 `serve_vllm.sh` defaults (512K production): `MAX_MODEL_LEN=524288 MAX_NUM_SEQS=8
 MAX_NUM_BATCHED_TOKENS=8192 GPU_MEMORY_UTILIZATION=0.7 LOG_PATH=/work/diag/vllm_serve.log
-READY_TIMEOUT=1800`. For the 128K config override `MAX_MODEL_LEN=131072
+READY_TIMEOUT=1800 BIND_HOST=0.0.0.0` (production; override `BIND_HOST=127.0.0.1` for
+loopback only). With the default `http://sc09dell02-g3.sc.intel.com:8000/v1` is reachable
+from other hosts. For the 128K config override `MAX_MODEL_LEN=131072
 GPU_MEMORY_UTILIZATION=0.5`.
 
 ## Required environment (all set by serve_vllm.sh)
@@ -90,7 +94,13 @@ VLLM_HPU_DSV41_TPC_ATTN=1
 VLLM_BUCKETING_FROM_FILE=/work/dsv41_codex_buckets.txt
 VLLM_FULL_WARMUP=false
 VLLM_HPU_DSV41_SWA_FP8=1        # default on; FP8 SWA KV (3.125 MiB / 128-token block)
+VLLM_HPU_DSV41_MOE_CHUNK=128    # default 128; chunk size for the fused EP MoE op
 ```
+
+Batched-decode P0 (2026-12-28): TPC mHC now runs for decode batches N≤64 (collapsed path
+N≤6) and the native MoE uses the EP-global convention + `chunk_size=128` — see the
+"Batched-decode P0 optimizations" section of `PERF_STATUS.md` (bs8 45.0→29–32 ms TPOT,
+156→208–269 tok/s; GSM8K-256 243/256).
 - `GC_KERNEL_PATH` MUST be exported **inside `bash -lc`** (the login profile
   `/etc/profile.d/habanalabs.sh` resets it to the stock DB) and MUST keep the stock
   `/usr/lib/habanalabs/libtpc_kernels.so` as the second entry.

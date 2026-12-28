@@ -119,6 +119,29 @@ file). Prefills stay single-request (`VLLM_PROMPT_BS_BUCKET_MAX=1`), decodes bat
   dimension itself is the batch sum under non-contiguous paged attention, and using it directly
   would inflate the compiled indexer width by the batch size at bs > 1.
 
+### Batched-decode P0 optimizations (2026-12-28, 1214 weights)
+
+- **mHC TPC path extended to decode batches**: `hc_mixes` (TPC `control_gemv_rrms_bf16` +
+  `mhc_gates_f32`) now runs for `1 <= N <= 64` (was `N == 1`), and the collapsed
+  `gates_post` path (`hc_mixes_gates` / `hc_post_collapse`) for `1 <= N <= 6` (was `1`).
+  Op parity vs torch: `pre/post/comb` ≤ 1.2e-4 for N=1–64; `gates_post` ≤ 2.4e-4 for N=1–6.
+- **MoE on the vllm-gaudi EP convention**: the native fused FP8 MoE call now passes the global
+  routing table with `experts_min=ep_start`, `experts_max=ep_start+47`, `total_experts=384`
+  and `chunk_size=128` (`VLLM_HPU_DSV41_MOE_CHUNK`, default 128; was local-id routing,
+  `total_experts=0`, `chunk_size=0`). Bit-identical output (relL2 0.0) in microbenchmarks.
+- Result (`vllm bench serve`, 8K/1K, same seeds as the sweep, 1214, 128K config on super20):
+
+| workload | baseline TPOT (ms) | after P0 (ms) | baseline tok/s | after P0 tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| bs1 8K/1K | 17.82 | **17.53** | 52.3 | **53.2** |
+| bs2 8K/1K | 30.38 | **22.3–25.1** | 61.6 | **73.7–88.9** |
+| bs4 8K/1K | 35.92 | **26.92** | 102.0 | **132.1** |
+| bs8 8K/1K | 45.00 | **29.1–32.3** | 155.8 | **208.3–268.6** |
+
+- Accuracy: single-stream logprobs unchanged (`The capital of France is` → ` Paris -0.3098`);
+  GSM8K first-256 on 1214 (patched) **243/256 = 94.9%** (historical range 236–243/256);
+  prefill also improves (MoE microbench m=512/2048/8192: 1.97→1.09, 2.17→1.14, 2.80→1.75 ms/layer).
+
 ## Accuracy
 
 | eval | result | note |
@@ -130,6 +153,7 @@ file). Prefills stay single-request (`VLLM_PROMPT_BS_BUCKET_MAX=1`), decodes bat
 | AIME 2026, **1214** (same harness, Gaudi super20) | **27/30 = 90.0%** | **Root cause found**: H200 `sc09super21-h200` serves `/home/yiliu7/DeepSeek-V4.1-Flash-1214` under both `…-1214` and `…-1017` aliases (`scripts/serve_deepseek_1214_d4567.sh`), so the earlier H200 27/30 was 1214 weights, not 1017. Gaudi-1214 matches H200-1214 (27/30, 26/30 per-problem agreement; `aime2026_09`/`11` token counts 6,188/6,224 and 18,476/18,701). No Gaudi accuracy regression; residual ±0.05–0.35 nat logprob deltas are H200-batch-jitter/numeric noise. Details: `vis/aime2026/README.md`. |
 | pre-optimization baseline (same harness) | 1228/1319 = 93.10% | no regression |
 | GSM8K first-256 subsets | 236–243 / 256 | batched eval is noisy: ±4 run-to-run |
+| GSM8K first-256 (1214, P0 patches, max_num_seqs 8) | **243/256 = 94.9%** | same sample file; top of historical range, no regression |
 
 ## Optimization history (super20, full bucket file, 8K / 10K context)
 
