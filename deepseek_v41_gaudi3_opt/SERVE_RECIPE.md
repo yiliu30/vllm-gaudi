@@ -1,6 +1,8 @@
 # DeepSeek V4.1 Flash on 8x Gaudi 3 — serve recipe
 
 Validated 2026-12-26 on sc09dell02-g3 (8x Gaudi 3), vLLM v1 + vllm-gaudi deepseek_v41 port.
+**Default model: DeepSeek-V4.1-Flash-1214** (switched from 1017 on 2026-12-27; AIME 2026
+27/30 = 90.0% vs 24/30 = 80.0%, see "Accuracy").
 Result: **~16.8 ms/token decode (~59.7 tok/s)** at 8–10K ctx, single sequence,
 GSM8K full set 1230/1319 (93.25%, baseline 1228/1319). 512K context enabled 2026-12-27
 with the FP8 SWA KV cache: GSM8K full 1233/1319 (93.48%, no regression) and
@@ -10,7 +12,8 @@ Concurrency 8 (`--max-num-seqs 8`) enabled the same day: 157 tok/s aggregate at 
 
 ## Node / container / paths
 - Host: `yiliu7@sc09dell02-g3.sc.intel.com`, container `vgdev`, 8x Gaudi 3.
-- Model: `/ckpt` in container (host tmpfs `/tmp/dsv41-1017`, ~2 min load).
+- Model: `/ckpt` in container = **DeepSeek-V4.1-Flash-1214** (host `/tmp/dsv41-1214`, ~2 min load;
+  1017 rollback at `/tmp/dsv41-1017`).
 - Shared NFS: host `/home/yiliu7/dsv41-g3` mounted as `/work` in the container.
 - Code: `/work/port/vllm-gaudi` (vllm_gaudi deepseek_v41 model port),
   runtime vLLM at `/work/vllm_runtime_site`, vllm CLI from site-packages.
@@ -32,17 +35,38 @@ Concurrency 8 (`--max-num-seqs 8`) enabled the same day: 157 tok/s aggregate at 
 - Serve script: `/work/serve_vllm.sh` (backup of pre-optimization script: `serve_vllm.sh.bak_preopt`).
 
 ## Model versions (1017 vs 1214)
+- **1214 (default)**: `/home/yiliu7/DeepSeek-V4.1-Flash-1214` (same Weka `/home`; identical
+  `config.json` and tensor names, different weights). Verified on sc09super20 and production:
+  AIME 2026 **27/30 (90.0%)**, matching the H200 reference endpoint — note
+  `sc09super21-h200:8000` actually serves 1214 under both `…-1214` and `…-1017` aliases
+  (`scripts/serve_deepseek_1214_d4567.sh`).
 - **1017**: `/ckpt` on sc09dell02 (host `/tmp/dsv41-1017`) — stage-1 model, AIME 2026 24/30 (80.0%).
-- **1214**: `/home/yiliu7/DeepSeek-V4.1-Flash-1214` (same Weka `/home`; identical `config.json`
-  and tensor names, different weights). Verified on sc09super20: AIME 2026 **27/30 (90.0%)**,
-  matching the H200 reference endpoint — note `sc09super21-h200:8000` actually serves 1214 under
-  both `…-1214` and `…-1017` aliases (`scripts/serve_deepseek_1214_d4567.sh`).
 - To serve 1214 on Gaudi: mount/copy it as `/ckpt` (e.g.
   `-v /home/yiliu7/DeepSeek-V4.1-Flash-1214:/ckpt:ro`) and use the same command; no code changes needed.
+  The one-step launcher `tpc_kernels/serve_deepseek_v41_gaudi3.sh` defaults to 1214 (picks
+  `/models/DeepSeek-V4.1-Flash-1214` or `/home/yiliu7/DeepSeek-V4.1-Flash-1214` if visible,
+  else `/ckpt`).
 - **Production (2026-12-27)**: sc09dell02 `vgdev` now serves **1214** (`/ckpt` →
   host `/tmp/dsv41-1214`); `/tmp/dsv41-1017` is kept for rollback. `serve_vllm.sh` falls back
   to `/work/vllm_runtime_site/bin/vllm` + `PYTHONPATH=/work/vllm_runtime_site:/work/port/vllm-gaudi`
   when vllm is not installed in the container image.
+
+## Accuracy (AIME 2026)
+
+Harness: `deepseek_v41_gaudi3_opt/vis/aime2026/aime_eval_http.py` (greedy, effort 100,
+32K cap, concurrency 8, `MathArena/aime_2026`, exact-integer match).
+
+| weights / server | correct | acc | hit 32K cap | mean completion tok |
+| --- | ---: | ---: | ---: | ---: |
+| 1017 — Gaudi 3 (`sc09dell02` prod, 512K) | 24/30 | 80.0% | 6 | 11,973 |
+| 1214 — Gaudi 3 (`sc09super20`, 128K) | **27/30** | **90.0%** | 3 | 8,501 |
+| 1214 — H200 (`sc09super21-h200`, alias `…-1017`) | **27/30** | **90.0%** | 3 | 9,350 |
+
+All misses are 32K-token truncations (repetition loops). Retrying the 7 1017-affected
+problems with `repetition_penalty=1.1`: Gaudi-1017 5/7 (combined 28/30 = 93.3%), H200 6/7
+(30/30 = 100%). Full details: `vis/aime2026/README.md`; per-problem records:
+`vis/aime2026/gaudi_1214_greedy_n1.json` (1214), `gaudi_greedy_n1.json` (1017),
+`h200_greedy_n1.json` (H200 1214).
 
 ## Start / restart
 ```bash

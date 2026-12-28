@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-step DeepSeek V4.1 Flash serving on 8x Gaudi 3 (vllm-gaudi).
+# One-step DeepSeek V4.1 Flash (1214 by default) serving on 8x Gaudi 3 (vllm-gaudi).
 #
 # Reproduces the tuned configuration: TPC decode kernels (Sinkhorn, attention,
 # N256 experts, mHC), compiled decode prep/Engram, fp32 all-gather collective and
@@ -14,7 +14,8 @@
 #             GPU_MEMORY_UTILIZATION=0.7); requires the FP8 SWA KV cache
 #             (VLLM_HPU_DSV41_SWA_FP8, default on)
 #
-# Environment overrides: MODEL (default /ckpt), SERVED_NAME, HOST, PORT,
+# Environment overrides: MODEL (default: DeepSeek-V4.1-Flash-1214, or /ckpt when the
+#   checkpoint is bind-mounted there), SERVED_NAME, HOST, PORT,
 #   MAX_MODEL_LEN (131072), MAX_NUM_SEQS (8), MAX_NUM_BATCHED_TOKENS (8192),
 #   GPU_MEMORY_UTILIZATION (0.5), DSV41_TPC_BUILD_DIR (/work/build_tpc),
 #   VLLM_BUCKETING_FROM_FILE (tpc_kernels/dsv41_codex_buckets.txt).
@@ -34,7 +35,22 @@ if [[ "${1:-}" == "--512k" ]]; then
     GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.7}"
 fi
 
-MODEL="${MODEL:-/ckpt}"
+# Default to the 1214 checkpoint. Inside the Habana container the weights are normally
+# bind-mounted at /ckpt (e.g. -v /home/yiliu7/DeepSeek-V4.1-Flash-1214:/ckpt:ro); when the
+# Weka path is directly visible it is picked up automatically.
+if [[ -z "${MODEL:-}" ]]; then
+    for candidate in \
+        /models/DeepSeek-V4.1-Flash-1214 \
+        /home/yiliu7/DeepSeek-V4.1-Flash-1214 \
+        /ckpt-1214 \
+        /ckpt; do
+        if [[ -d "$candidate" && -f "$candidate/config.json" ]]; then
+            MODEL="$candidate"
+            break
+        fi
+    done
+    MODEL="${MODEL:-/ckpt}"
+fi
 SERVED_NAME="${SERVED_NAME:-deepseek-v4.1-flash-thinking}"
 BUILD_DIR="${DSV41_TPC_BUILD_DIR:-/work/build_tpc}"
 BUCKET_FILE="${VLLM_BUCKETING_FROM_FILE:-$HERE/dsv41_codex_buckets.txt}"

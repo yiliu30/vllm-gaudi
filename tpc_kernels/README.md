@@ -1,5 +1,9 @@
 # TPC kernels for DeepSeek V4.1 on Gaudi 3
 
+Default checkpoint for serving: **DeepSeek-V4.1-Flash-1214** (identical config and tensor
+names to 1017; see `deepseek_v41_gaudi3_opt/SERVE_RECIPE.md` for the accuracy comparison:
+AIME 2026 27/30 = 90.0% vs 24/30 = 80.0%).
+
 Vendored TPC kernel sources, host glue and PT2 op bindings used by
 `vllm_gaudi/models/deepseek_v41/*` when the TPC feature switches are enabled
 (`VLLM_HPU_DSV4_TPC_SINKHORN`, `VLLM_HPU_DSV41_TPC_ATTN`, `VLLM_HPU_DSV41_MOE_N256`,
@@ -54,10 +58,13 @@ Inside the Habana container, from the vllm-gaudi checkout:
 tpc_kernels/build_tpc.sh                       # default /work/build_tpc
 
 # start the server with the tuned configuration (builds first if --build is given)
-tpc_kernels/serve_deepseek_v41_gaudi3.sh       # MODEL=/ckpt, port 8000
+tpc_kernels/serve_deepseek_v41_gaudi3.sh       # default model 1214 (/ckpt or Weka path), port 8000
 tpc_kernels/serve_deepseek_v41_gaudi3.sh --build   # build + serve in one step
 tpc_kernels/serve_deepseek_v41_gaudi3.sh --512k    # 512K ctx: MAX_MODEL_LEN=524288, GPU_MEMORY_UTILIZATION=0.7
 # extra arguments are passed through to `vllm serve`, e.g. --port 8001
+
+# container bind for the 1214 checkpoint (if /ckpt is not already 1214):
+#   docker run ... -v /home/yiliu7/DeepSeek-V4.1-Flash-1214:/ckpt:ro ...
 ```
 
 `serve_deepseek_v41_gaudi3.sh` exports the full configuration
