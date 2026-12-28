@@ -101,6 +101,8 @@ class V41ForwardState:
     query_lens_cpu: Optional[list[int]] = None
     engram_rows: Optional[list] = field(default=None)
     comp_keys_buf: Optional[torch.Tensor] = None
+    vmask_buf: Optional[torch.Tensor] = None
+    sdpa_mask_buf: Optional[torch.Tensor] = None
     pos_i32: Optional[torch.Tensor] = None
     win_valid: Optional[torch.Tensor] = None
     win_idx: Optional[torch.Tensor] = None

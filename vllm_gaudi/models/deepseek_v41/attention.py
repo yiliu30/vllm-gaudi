@@ -179,18 +179,20 @@ def _attend_fsdpa(
     valid: torch.Tensor,
     sink: torch.Tensor,
     scale: float,
+    mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fused HPU SDPA for per-query gathered MQA keys, with an explicit sink correction."""
     batch, heads, head_dim = query.shape
     kv_len = keys.size(1)
-    mask = torch.zeros(
-        (batch, 1, 1, 1, kv_len),
-        dtype=query.dtype,
-        device=query.device,
-    )
-    mask = mask.masked_fill(
-        ~valid.reshape(batch, 1, 1, 1, kv_len), torch.finfo(query.dtype).min
-    )
+    if mask is None:
+        mask = torch.zeros(
+            (batch, 1, 1, 1, kv_len),
+            dtype=query.dtype,
+            device=query.device,
+        )
+        mask = mask.masked_fill(
+            ~valid.reshape(batch, 1, 1, 1, kv_len), torch.finfo(query.dtype).min
+        )
     q5 = query.reshape(batch, 1, heads, 1, head_dim)
     k5 = keys.reshape(batch, 1, 1, kv_len, head_dim)
     out, row_max, inv_sum, _ = torch.ops.hpu.sdpa_recomp_fwd(
@@ -606,6 +608,10 @@ class HpuDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 cvalid = cslot >= 0
                 comp_keys = None
                 buf = state.comp_keys_buf
+                vmask_buf = state.vmask_buf
+                mask_buf = state.sdpa_mask_buf
+                sdpa_mask = None
+                vmask = None
                 if (
                     buf is not None
                     and buf.dtype == torch.bfloat16
@@ -626,12 +632,32 @@ class HpuDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 if comp_keys is None:
                     comp_keys = comp_cache[cslot.clamp_min(0).long()]
                 keys = torch.cat((swa_keys, comp_keys), dim=1)
-                vmask = torch.cat((swa_valid, cvalid), dim=1)
+                if vmask_buf is not None and mask_buf is not None:
+                    # The validity mask (and its bf16 SDPA form) is shared by all
+                    # compressed layers of a block; rebuild it at the indexer layer.
+                    if self.indexer is not None:
+                        vmask_buf[:, :SWA_WINDOW].copy_(swa_valid)
+                        vmask_buf[:, SWA_WINDOW:].copy_(cvalid)
+                        mask_buf.copy_(
+                            torch.zeros(
+                                (n_tokens, 1, 1, 1, vmask_buf.shape[1]),
+                                dtype=q_t.dtype,
+                                device=q_t.device,
+                            ).masked_fill(
+                                ~vmask_buf.view(n_tokens, 1, 1, 1, vmask_buf.shape[1]),
+                                torch.finfo(q_t.dtype).min,
+                            )
+                        )
+                    vmask = vmask_buf
+                    sdpa_mask = mask_buf
+                if vmask is None:
+                    vmask = torch.cat((swa_valid, cvalid), dim=1)
             else:
                 keys = swa_keys
                 vmask = swa_valid
+                sdpa_mask = None
             if self._fsdpa:
-                o = _attend_fsdpa(q_t, keys, vmask, self.attn_sink, self.scale)
+                o = _attend_fsdpa(q_t, keys, vmask, self.attn_sink, self.scale, sdpa_mask)
             else:
                 o = _attend_fast(q_t, keys, vmask, self.attn_sink, self.scale)
         else:

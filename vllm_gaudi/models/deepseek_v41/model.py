@@ -663,6 +663,24 @@ class HpuDeepseekV41Model(nn.Module):
                 if seq_len == 1 and index_topk > 0 and int(getattr(self.config, "head_dim", 0)) > 0
                 else None
             ),
+            vmask_buf=(
+                torch.empty(n_tokens, SWA_WINDOW + index_topk, dtype=torch.bool, device=device)
+                if seq_len == 1 and index_topk > 0
+                else None
+            ),
+            sdpa_mask_buf=(
+                torch.empty(
+                    n_tokens,
+                    1,
+                    1,
+                    1,
+                    SWA_WINDOW + index_topk,
+                    dtype=torch.bfloat16,
+                    device=device,
+                )
+                if seq_len == 1 and index_topk > 0
+                else None
+            ),
             pos_i32=pos_i32,
             win_valid=win_valid,
             win_idx=win_idx,
