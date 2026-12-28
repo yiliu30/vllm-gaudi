@@ -28,6 +28,7 @@ FP8_MAX = 240.0
 _MAX_E4M3 = 448.0
 
 _TP_ALLGATHER_ENV = "VLLM_HPU_DSV41_TP_ALLGATHER"
+_TP_AR_MODE_ENV = "VLLM_HPU_DSV41_TP_AR_MODE"
 _TP_GROUP_NAME: str | None = None
 
 
@@ -57,6 +58,9 @@ def tp_all_reduce_fast(x: torch.Tensor, world: int) -> torch.Tensor:
     """
     from vllm.distributed import tensor_model_parallel_all_reduce
 
+    mode = os.environ.get(_TP_AR_MODE_ENV, "auto").strip().lower()
+    if mode == "none":
+        return x
     allgather_enabled = os.environ.get(_TP_ALLGATHER_ENV, "1").strip().lower() not in (
         "0",
         "false",
