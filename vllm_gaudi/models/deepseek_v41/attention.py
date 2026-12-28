@@ -593,7 +593,27 @@ class HpuDeepseekV41Attention(nn.Module, AttentionLayerBase):
             if compressed:
                 cslot = state.topk
                 cvalid = cslot >= 0
-                comp_keys = comp_cache[cslot.clamp_min(0).long()]
+                comp_keys = None
+                buf = state.comp_keys_buf
+                if (
+                    buf is not None
+                    and buf.dtype == torch.bfloat16
+                    and comp_cache.dtype == torch.bfloat16
+                ):
+                    # Layers between two indexer layers share the compressed KV
+                    # source and the same top-k slots, so the gathered keys are
+                    # identical: gather once at the indexer layer, reuse after.
+                    if self.indexer is not None:
+                        buf.copy_(
+                            torch.index_select(
+                                comp_cache,
+                                0,
+                                cslot.clamp_min(0).long().reshape(-1),
+                            )
+                        )
+                    comp_keys = buf.view(cslot.shape[0], cslot.shape[1], comp_cache.shape[-1])
+                if comp_keys is None:
+                    comp_keys = comp_cache[cslot.clamp_min(0).long()]
                 keys = torch.cat((swa_keys, comp_keys), dim=1)
                 vmask = torch.cat((swa_valid, cvalid), dim=1)
             else:

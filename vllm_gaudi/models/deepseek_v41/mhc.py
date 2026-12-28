@@ -25,7 +25,7 @@ _DEFAULT_MHC_LIBS = (
     "/work/build_tpc/hpu_dsv41_control_pt2.so"
 )
 _GEMV_RRMS_OP_NAME = "custom_deepseek_v41_control_gemv_rrms_bf16_gaudi2"
-_GEMV_RRMS_BATCH_OP_NAME = "custom_deepseek_v41_control_rrms_unpack_bf16_gaudi2"
+_GEMV_RRMS_BATCH_OP_NAME = "custom_deepseek_v41_control_rrms_parallel_bf16_gaudi2"
 _GATES_OP_NAME = "custom_deepseek_v41_mhc_gates_f32_gaudi2"
 _GATES_POST_OP_NAME = "custom_deepseek_v41_mhc_gates_post_gaudi2"
 
@@ -90,7 +90,7 @@ _GEMV_RRMS_TPC_OP, _GATES_TPC_OP, _GATES_POST_TPC_OP, _GEMV_RRMS_BATCH_OP = _loa
 
 
 def _gemv_rrms_op(n_tokens: int):
-    """Batched (N>=2) decode uses the bit-exact SW_LINEAR unpack GEMV variant."""
+    """Batched (N>=2) decode uses the parallel-accumulator GEMV variant."""
     if n_tokens >= 2 and _GEMV_RRMS_BATCH_OP is not None:
         return _GEMV_RRMS_BATCH_OP
     return _GEMV_RRMS_TPC_OP

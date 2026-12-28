@@ -100,6 +100,7 @@ class V41ForwardState:
     candidate_width: int = 0
     query_lens_cpu: Optional[list[int]] = None
     engram_rows: Optional[list] = field(default=None)
+    comp_keys_buf: Optional[torch.Tensor] = None
 
 
 def is_decode_step(state: V41ForwardState) -> bool:

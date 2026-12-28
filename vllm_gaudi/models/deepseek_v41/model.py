@@ -630,6 +630,16 @@ class HpuDeepseekV41Model(nn.Module):
             candidate_blocks=candidate_blocks,
             candidate_width=candidate_width,
             query_lens_cpu=query_lens_cpu,
+            comp_keys_buf=(
+                torch.empty(
+                    n_tokens * index_topk,
+                    int(getattr(self.config, "head_dim", 0)),
+                    dtype=torch.bfloat16,
+                    device=device,
+                )
+                if seq_len == 1 and index_topk > 0 and int(getattr(self.config, "head_dim", 0)) > 0
+                else None
+            ),
         )
 
         engram_rows = self._engram_hashes(attn_metadata.v41_ngram_ids)
