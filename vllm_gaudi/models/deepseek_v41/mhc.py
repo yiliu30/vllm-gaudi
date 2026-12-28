@@ -130,7 +130,7 @@ def hc_mixes(
     if (
         _GEMV_RRMS_TPC_OP is not None
         and hc == 4
-        and h.shape[0] == 1
+        and 1 <= h.shape[0] <= 64
         and h.dtype == torch.bfloat16
         and h.device.type == "hpu"
         and fn.dtype == torch.float32
@@ -144,9 +144,10 @@ def hc_mixes(
         mixes = out25[:, :mix_rows].contiguous()
         rrms = out25[:, mix_rows : mix_rows + 1].contiguous()
         gates = _GATES_TPC_OP(mixes, rrms, scale.reshape(-1).contiguous(), base.reshape(-1).contiguous())
-        pre = gates[:, :hc].reshape(1, hc, 1)
-        post = gates[:, hc : 2 * hc].reshape(1, hc, 1)
-        comb = gates[:, 2 * hc :].reshape(1, hc, hc)
+        n_tokens = h.shape[0]
+        pre = gates[:, :hc].reshape(n_tokens, hc, 1)
+        post = gates[:, hc : 2 * hc].reshape(n_tokens, hc, 1)
+        comb = gates[:, 2 * hc :].reshape(n_tokens, hc, hc)
         return pre, post, comb
     flat = h.flatten(1).float()
     norm = torch.rsqrt(flat.square().mean(-1, keepdim=True) + norm_eps)
@@ -221,7 +222,7 @@ def collapsed_decode_available(hidden: torch.Tensor, hc_mult: int) -> bool:
         and _GATES_TPC_OP is not None
         and hc_mult == 4
         and hidden.dim() == 2
-        and hidden.shape[0] == 1
+        and 1 <= hidden.shape[0] <= 6
         and hidden.dtype == torch.bfloat16
         and hidden.device.type == "hpu"
     )
@@ -237,12 +238,12 @@ def hc_mixes_gates(
     sinkhorn_iters: int,
     eps: float,
 ):
-    """Decode (N=1) mHC gates tensor [1, 24] (pre, post, comb), or None."""
+    """Decode mHC gates tensor [N, 24] (pre, post, comb) for N <= 6, or None."""
     if (
         _GEMV_RRMS_TPC_OP is None
         or _GATES_TPC_OP is None
         or h.dim() != 3
-        or h.shape[0] != 1
+        or not (1 <= h.shape[0] <= 6)
         or h.size(-2) != 4
         or h.dtype != torch.bfloat16
         or h.device.type != "hpu"
@@ -264,5 +265,8 @@ def hc_mixes_gates(
 def hc_post_collapse(y: torch.Tensor, residual: torch.Tensor, gates: torch.Tensor | None):
     """Fused hc_post + next hc_pre; returns (residual_new, collapsed) or None."""
     if _GATES_POST_TPC_OP is None or gates is None:
+        return None
+    n_tokens = y.shape[0] if y.dim() == 2 else 0
+    if not (1 <= n_tokens <= 6) or residual.dim() != 3 or residual.shape[0] != n_tokens:
         return None
     return _GATES_POST_TPC_OP(y.contiguous(), residual.contiguous(), gates.contiguous())

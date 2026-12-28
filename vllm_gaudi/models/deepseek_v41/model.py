@@ -235,7 +235,12 @@ class HpuDeepseekV41DecoderLayer(nn.Module):
         *,
         skip_compressor: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if pre_mix.dim() == 2 and h.dim() == 3 and h.shape[0] == 1:
+        if (
+            pre_mix.dim() == 2
+            and h.dim() == 3
+            and 1 <= h.shape[0] <= 6
+            and pre_mix.shape[0] == h.shape[0]
+        ):
             gates_a = hc_mixes_gates(
                 h,
                 self.hc_attn_fn,

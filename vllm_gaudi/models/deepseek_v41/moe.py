@@ -30,6 +30,7 @@ _N256_TOKEN_WIDE_OP = "custom_deepseek_v41_expert_n256_moe_token_wide_sat_fp8_ga
 _TPC_MOE_OP_LIBRARY_ENV = "VLLM_HPU_DSV41_TPC_MOE_LIBRARY"
 _DEFAULT_TPC_MOE_OP_LIBRARY = "/work/build_tpc/hpu_dsv41_moe_pt2.so"
 _TPC_KERNEL_DB_NAME = "libdeepseek_v4_gaudi2_kernels.so"
+_NATIVE_MOE_CHUNK_SIZE = int(os.environ.get("VLLM_HPU_DSV41_MOE_CHUNK", "128"))
 _N256_AVAILABLE: bool | None = None
 
 
@@ -326,10 +327,16 @@ class HpuV41MoE(nn.Module):
         weights: torch.Tensor,
     ) -> torch.Tensor:
         self._ensure_native_views()
-        local_ids = indices - self.ep_start
-        in_local = (local_ids >= 0) & (local_ids < self.n_local_experts)
-        safe_indices = torch.where(in_local, local_ids, self.n_local_experts).to(torch.int64)
-        safe_weights = (weights * in_local).to(torch.bfloat16)
+        # Standard vllm-gaudi EP convention: pass the global routing table and the
+        # global expert range; the fused MoE op filters to [experts_min, experts_max]
+        # and indexes the local weight list relative to experts_min. With
+        # total_experts + chunk_size set the kernel schedules expert chunks
+        # efficiently (bit-identical to the local-id routing it replaces).
+        safe_indices = indices.to(torch.int64).contiguous()
+        safe_weights = weights.to(torch.bfloat16).contiguous()
+        experts_min = self.ep_start
+        experts_max = self.ep_start + self.n_local_experts - 1
+        chunk_size = _NATIVE_MOE_CHUNK_SIZE
 
         def run_rows(a: torch.Tensor, scale: torch.Tensor, idx: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
             return torch.ops.hpu.mixture_of_experts.fp8_fused_weights_dynamic(
@@ -343,8 +350,10 @@ class HpuV41MoE(nn.Module):
                 d_scale_w3=self._w2_scale_views,
                 permuted_weights=True,
                 activation="silu",
-                experts_min=0,
-                experts_max=self.n_local_experts - 1,
+                experts_min=experts_min,
+                experts_max=experts_max,
+                chunk_size=chunk_size,
+                total_experts=self.n_routed_experts,
             )
 
         max_rows = 8192
