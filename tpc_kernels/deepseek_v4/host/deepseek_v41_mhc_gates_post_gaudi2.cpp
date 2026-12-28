@@ -15,7 +15,7 @@ tpc_lib_api::GlueCodeReturn DeepseekV41MhcGatesPostGaudi2::GetGcDefinitions(
   if(t.geometry.dataType!=type || t.geometry.dims!=sizes.size())return false;
   unsigned d=0;for(auto n:sizes)if(t.geometry.maxSizes[d++]!=n)return false;return true;
  };
- if(!tokens || tokens>6 || (x.dims!=2 && x.dims!=3) ||
+ if(!tokens || tokens>8 || (x.dims!=2 && x.dims!=3) ||
     (x.dims==3 && (ranks<2 || ranks>8)) || x.dataType!=DATA_BF16 || x.maxSizes[0]!=5120 ||
     !check(p->inputTensors[1],DATA_BF16,{5120,4,tokens}) ||
     !check(p->inputTensors[2],DATA_F32,{24,tokens}) ||

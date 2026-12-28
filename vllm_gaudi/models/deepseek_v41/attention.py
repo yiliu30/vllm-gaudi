@@ -527,9 +527,11 @@ class HpuDeepseekV41Attention(nn.Module, AttentionLayerBase):
             if phase is not None and phase.dtype == torch.float32 and phase.shape[-1] == 64:
                 tpc_phase = phase
         if tpc_phase is not None:
-            pos_i32 = (
-                state.positions.clamp(0, tpc_phase.shape[0] - 1).to(torch.int32).contiguous()
-            )
+            pos_i32 = state.pos_i32
+            if pos_i32 is None:
+                pos_i32 = (
+                    state.positions.clamp(0, tpc_phase.shape[0] - 1).to(torch.int32).contiguous()
+                )
             qr = _TPC_OPS["custom_deepseek_v41_attention_norm_bf16_gaudi2"](
                 qr_raw.contiguous(), self.q_norm.weight, self.eps
             )
@@ -554,9 +556,15 @@ class HpuDeepseekV41Attention(nn.Module, AttentionLayerBase):
             q = apply_rope_tail(q, layer_cos, layer_sin)
         swa_cache = self.swa_cache_layer.kv_cache
         assert swa_cache is not None
-        write_valid = state.valid & (state.swa_slots >= 0)
-        pad_slot = swa_cache.shape[0] - BLOCK_SIZE
-        write_idx = torch.where(write_valid, state.swa_slots, torch.full_like(state.swa_slots, pad_slot))
+        write_valid = state.write_valid
+        write_idx = state.write_idx
+        if write_valid is None:
+            write_valid = state.valid & (state.swa_slots >= 0)
+        if write_idx is None:
+            pad_slot = swa_cache.shape[0] - BLOCK_SIZE
+            write_idx = torch.where(
+                write_valid, state.swa_slots, torch.full_like(state.swa_slots, pad_slot)
+            )
         if swa_cache.dtype != kv_swa.dtype:
             kv_swa = kv_swa.to(swa_cache.dtype)
         swa_cache.index_copy_(0, write_idx, kv_swa)
@@ -582,9 +590,12 @@ class HpuDeepseekV41Attention(nn.Module, AttentionLayerBase):
         comp_cache = self._source_compressed_cache() if compressed else None
         if is_decode_step(state):
             q_t = q
-            swa_slots_t = state.win_slots
-            swa_valid = swa_slots_t >= 0
-            swa_idx = swa_slots_t.clamp_min(0)
+            swa_valid = state.win_valid
+            swa_idx = state.win_idx
+            if swa_valid is None or swa_idx is None:
+                swa_slots_t = state.win_slots
+                swa_valid = swa_slots_t >= 0
+                swa_idx = swa_slots_t.clamp_min(0)
             swa_keys = torch.index_select(swa_cache, 0, swa_idx.reshape(-1)).reshape(
                 *swa_idx.shape, swa_cache.shape[-1]
             )

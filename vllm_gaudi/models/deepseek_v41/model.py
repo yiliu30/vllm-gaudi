@@ -39,6 +39,7 @@ from .engram import (
     _find_tokenizer_path,
 )
 from .kvmap import (
+    BLOCK_SIZE,
     SWA_WINDOW,
     V41ForwardState,
     build_window_slots,
@@ -238,7 +239,7 @@ class HpuDeepseekV41DecoderLayer(nn.Module):
         if (
             pre_mix.dim() == 2
             and h.dim() == 3
-            and 1 <= h.shape[0] <= 6
+            and 1 <= h.shape[0] <= 8
             and pre_mix.shape[0] == h.shape[0]
         ):
             gates_a = hc_mixes_gates(
@@ -337,6 +338,7 @@ class HpuDeepseekV41Model(nn.Module):
         self.hc_mult = int(config.hc_mult)
         self.rms_norm_eps = float(config.rms_norm_eps)
         self.engram_layer_ids = [int(i) for i in getattr(config, "engram_layer_ids", []) or []]
+        self._swa_pad_slot: Optional[int] = None
 
         self.embed_tokens = VocabParallelEmbedding(
             int(config.vocab_size),
@@ -465,6 +467,11 @@ class HpuDeepseekV41Model(nn.Module):
     def resolve_kv_cache_aliases(self) -> None:
         for layer in self.layers:
             layer.attn.resolve_kv_cache_aliases()
+        if self.layers:
+            layer0 = getattr(self.layers[0], "_orig_mod", self.layers[0])
+            cache = getattr(layer0.attn.swa_cache_layer, "kv_cache", None)
+            if cache is not None:
+                self._swa_pad_slot = int(cache.shape[0]) - BLOCK_SIZE
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -612,6 +619,22 @@ class HpuDeepseekV41Model(nn.Module):
             safe_pos = positions_flat.clamp_min(0)
             cos_plain, sin_plain = self.rope.cos_sin(safe_pos, compressed=False)
             cos_comp, sin_comp = self.rope.cos_sin(safe_pos, compressed=True)
+        pos_i32 = win_valid = win_idx = write_valid = write_idx = None
+        if seq_len == 1:
+            phase_len = int(getattr(self.rope, "max_position", 0))
+            if phase_len > 0:
+                pos_i32 = (
+                    positions_flat.clamp(0, phase_len - 1).to(torch.int32).contiguous()
+                )
+            win_valid = win_slots >= 0
+            win_idx = win_slots.clamp_min(0)
+            write_valid = valid & (swa_slots >= 0)
+            if self._swa_pad_slot is not None:
+                write_idx = torch.where(
+                    write_valid,
+                    swa_slots,
+                    torch.full_like(swa_slots, self._swa_pad_slot),
+                )
         state = V41ForwardState(
             block_table=block_table,
             context_lens=context_lens,
@@ -640,6 +663,11 @@ class HpuDeepseekV41Model(nn.Module):
                 if seq_len == 1 and index_topk > 0 and int(getattr(self.config, "head_dim", 0)) > 0
                 else None
             ),
+            pos_i32=pos_i32,
+            win_valid=win_valid,
+            win_idx=win_idx,
+            write_valid=write_valid,
+            write_idx=write_idx,
         )
 
         engram_rows = self._engram_hashes(attn_metadata.v41_ngram_ids)

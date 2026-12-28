@@ -236,7 +236,7 @@ def collapsed_decode_available(hidden: torch.Tensor, hc_mult: int) -> bool:
         and _GATES_TPC_OP is not None
         and hc_mult == 4
         and hidden.dim() == 2
-        and 1 <= hidden.shape[0] <= 6
+        and 1 <= hidden.shape[0] <= 8
         and hidden.dtype == torch.bfloat16
         and hidden.device.type == "hpu"
     )
@@ -252,12 +252,12 @@ def hc_mixes_gates(
     sinkhorn_iters: int,
     eps: float,
 ):
-    """Decode mHC gates tensor [N, 24] (pre, post, comb) for N <= 6, or None."""
+    """Decode mHC gates tensor [N, 24] (pre, post, comb) for N <= 8, or None."""
     if (
         _GEMV_RRMS_TPC_OP is None
         or _GATES_TPC_OP is None
         or h.dim() != 3
-        or not (1 <= h.shape[0] <= 6)
+        or not (1 <= h.shape[0] <= 8)
         or h.size(-2) != 4
         or h.dtype != torch.bfloat16
         or h.device.type != "hpu"
@@ -281,6 +281,6 @@ def hc_post_collapse(y: torch.Tensor, residual: torch.Tensor, gates: torch.Tenso
     if _GATES_POST_TPC_OP is None or gates is None:
         return None
     n_tokens = y.shape[0] if y.dim() == 2 else 0
-    if not (1 <= n_tokens <= 6) or residual.dim() != 3 or residual.shape[0] != n_tokens:
+    if not (1 <= n_tokens <= 8) or residual.dim() != 3 or residual.shape[0] != n_tokens:
         return None
     return _GATES_POST_TPC_OP(y.contiguous(), residual.contiguous(), gates.contiguous())
