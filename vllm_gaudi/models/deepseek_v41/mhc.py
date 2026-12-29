@@ -26,6 +26,7 @@ _DEFAULT_MHC_LIBS = (
 )
 _GEMV_RRMS_OP_NAME = "custom_deepseek_v41_control_gemv_rrms_bf16_gaudi2"
 _GEMV_RRMS_BATCH_OP_NAME = "custom_deepseek_v41_control_rrms_parallel_bf16_gaudi2"
+_GEMV_RRMS_SWIZZLED_OP_NAME = "custom_deepseek_v41_control_rrms_swizzled_bf16_gaudi2"
 _GATES_OP_NAME = "custom_deepseek_v41_mhc_gates_f32_gaudi2"
 _GATES_POST_OP_NAME = "custom_deepseek_v41_mhc_gates_post_gaudi2"
 
@@ -58,35 +59,43 @@ _SINKHORN_TPC_OP = _load_sinkhorn_tpc_op()
 def _load_mhc_tpc_ops():
     """Load the fused decode mHC kernels (GEMV+RRMS, gates+softmax+Sinkhorn, post+collapse)."""
     if os.environ.get(_MHC_ENABLE_ENV, "1").strip().lower() in ("0", "false", "no", "off"):
-        return None, None, None, None
+        return None, None, None, None, None
     if _TPC_KERNEL_DB_NAME not in os.environ.get("GC_KERNEL_PATH", ""):
-        return None, None, None, None
+        return None, None, None, None, None
     libs = os.environ.get(_MHC_LIBS_ENV, _DEFAULT_MHC_LIBS).split(":")
     try:
         import habana_frameworks.torch  # noqa: F401
         if not torch.hpu.is_available():
-            return None, None, None, None
+            return None, None, None, None, None
         for lib in libs:
             if lib and os.path.isfile(lib):
                 torch.ops.load_library(lib)
         namespace = torch.ops.custom_op
         gemv = getattr(namespace, _GEMV_RRMS_OP_NAME, None)
         gemv_batch = getattr(namespace, _GEMV_RRMS_BATCH_OP_NAME, None)
+        gemv_swizzled = getattr(namespace, _GEMV_RRMS_SWIZZLED_OP_NAME, None)
         gates = getattr(namespace, _GATES_OP_NAME, None)
         gates_post = getattr(namespace, _GATES_POST_OP_NAME, None)
     except Exception:
-        return None, None, None, None
+        return None, None, None, None, None
     if callable(gemv) and callable(gates):
         return (
             gemv,
             gates,
             (gates_post if callable(gates_post) else None),
             (gemv_batch if callable(gemv_batch) else None),
+            (gemv_swizzled if callable(gemv_swizzled) else None),
         )
-    return None, None, None, None
+    return None, None, None, None, None
 
 
-_GEMV_RRMS_TPC_OP, _GATES_TPC_OP, _GATES_POST_TPC_OP, _GEMV_RRMS_BATCH_OP = _load_mhc_tpc_ops()
+(
+    _GEMV_RRMS_TPC_OP,
+    _GATES_TPC_OP,
+    _GATES_POST_TPC_OP,
+    _GEMV_RRMS_BATCH_OP,
+    _GEMV_RRMS_SWIZZLED_OP,
+) = _load_mhc_tpc_ops()
 
 
 def _gemv_rrms_op(n_tokens: int):
@@ -251,6 +260,7 @@ def hc_mixes_gates(
     norm_eps: float,
     sinkhorn_iters: int,
     eps: float,
+    fn_swizzled: torch.Tensor | None = None,
 ):
     """Decode mHC gates tensor [N, 24] (pre, post, comb) for N <= 8, or None."""
     if (
@@ -268,7 +278,10 @@ def hc_mixes_gates(
         or eps != _SINKHORN_TPC_EPS
     ):
         return None
-    out25 = _gemv_rrms_op(h.shape[0])(h.flatten(1).contiguous(), fn, norm_eps)
+    if fn_swizzled is not None and h.shape[0] >= 2 and _GEMV_RRMS_SWIZZLED_OP is not None:
+        out25 = _GEMV_RRMS_SWIZZLED_OP(h.flatten(1).contiguous(), fn_swizzled, norm_eps)
+    else:
+        out25 = _gemv_rrms_op(h.shape[0])(h.flatten(1).contiguous(), fn, norm_eps)
     mixes = out25[:, :24].contiguous()
     rrms = out25[:, 24:25].contiguous()
     return _GATES_TPC_OP(

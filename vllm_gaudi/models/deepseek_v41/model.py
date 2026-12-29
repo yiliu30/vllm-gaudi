@@ -184,6 +184,12 @@ def _lazy_hpu_flush() -> None:
     torch.hpu.synchronize()
 
 
+def _swizzle_mhc_fn(fn: torch.Tensor) -> torch.Tensor:
+    """Reorder ``[mix_rows, 20480]`` mHC weights to the TPC swizzled ``[160, mix_rows, 128]`` layout."""
+    rows, width = fn.shape
+    return fn.reshape(rows, width // 128, 128).permute(1, 0, 2).contiguous()
+
+
 class HpuDeepseekV41DecoderLayer(nn.Module):
     def __init__(self, vllm_config: VllmConfig, prefix: str, rope: HpuV41Rope) -> None:
         super().__init__()
@@ -206,6 +212,8 @@ class HpuDeepseekV41DecoderLayer(nn.Module):
         self.hc_ffn_fn = nn.Parameter(torch.empty(mix_rows, hc_dim, dtype=torch.float32), requires_grad=False)
         self.hc_ffn_scale = nn.Parameter(torch.empty(3, dtype=torch.float32), requires_grad=False)
         self.hc_ffn_base = nn.Parameter(torch.empty(mix_rows, dtype=torch.float32), requires_grad=False)
+        self.hc_attn_fn_swizzled = None
+        self.hc_ffn_fn_swizzled = None
 
         self.attn_norm = HpuV41RMSNorm(self.hidden_size, self.rms_norm_eps)
         self.ffn_norm = HpuV41RMSNorm(self.hidden_size, self.rms_norm_eps)
@@ -219,6 +227,9 @@ class HpuDeepseekV41DecoderLayer(nn.Module):
     def finalize(self) -> None:
         self.attn_norm.process_weights_after_loading()
         self.ffn_norm.process_weights_after_loading()
+        if self.hc_attn_fn.device.type == "hpu":
+            self.hc_attn_fn_swizzled = _swizzle_mhc_fn(self.hc_attn_fn)
+            self.hc_ffn_fn_swizzled = _swizzle_mhc_fn(self.hc_ffn_fn)
         self.attn.finalize()
         self.ffn.finalize()
         if self.engram is not None:
@@ -250,6 +261,7 @@ class HpuDeepseekV41DecoderLayer(nn.Module):
                 norm_eps=self.rms_norm_eps,
                 sinkhorn_iters=self.hc_sinkhorn_iters,
                 eps=self.hc_eps,
+                fn_swizzled=self.hc_attn_fn_swizzled,
             )
             if gates_a is not None:
                 x = self.attn_norm(pre_mix)
@@ -271,6 +283,7 @@ class HpuDeepseekV41DecoderLayer(nn.Module):
                     norm_eps=self.rms_norm_eps,
                     sinkhorn_iters=self.hc_sinkhorn_iters,
                     eps=self.hc_eps,
+                    fn_swizzled=self.hc_ffn_fn_swizzled,
                 )
                 if gates_f is not None:
                     x = self.ffn_norm(collapsed)
