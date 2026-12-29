@@ -11,6 +11,12 @@ struct Params {int ratio,reindex,blocks,local_heads;};
 struct ThresholdParams {int ratio,reindex,blocks,variant;};
 constexpr auto reduce_schema = "custom_op::custom_deepseek_v41_index_reduce_bf16_gaudi2";
 struct ReduceParams {int ratio,local_heads;};
+constexpr auto decode_topk_threshold_schema =
+    "custom_op::custom_deepseek_v41_decode_topk_threshold_gaudi2";
+constexpr auto decode_topk_emit_schema =
+    "custom_op::custom_deepseek_v41_decode_topk_emit_gaudi2";
+struct DecodeTopkThresholdParams {int width,topk;};
+struct DecodeTopkEmitParams {int meta_width,topk,spb;};
 Meta reduce_metadata(const at::Stack& s) {
     const auto raw=s.at(0).toTensor(),weights=s.at(1).toTensor(),positions=s.at(2).toTensor();
     const int64_t ratio=s.at(3).toInt(),local_heads=s.at(4).toInt(),batch=raw.size(0),rows=raw.size(2);
@@ -23,6 +29,32 @@ Meta reduce_metadata(const at::Stack& s) {
         TORCH_CHECK(t.is_contiguous()&&!t.requires_grad()&&t.device()==raw.device(),
                     "Index MME reduction tensors must be contiguous on one device");}
     return {{at::kFloat,{batch,rows}}};
+}
+Meta decode_topk_threshold_metadata(const at::Stack& s) {
+    const auto scores=s.at(0).toTensor();
+    const int64_t topk=s.at(1).toInt();
+    TORCH_CHECK(scores.scalar_type()==at::kFloat&&scores.dim()==2&&scores.size(0)>=1&&
+        scores.size(0)<=64&&scores.size(1)>=128&&scores.size(1)<=8192&&scores.size(1)%128==0&&
+        topk>=1&&topk<=512&&topk<=scores.size(1)&&scores.is_contiguous()&&!scores.requires_grad(),
+        "Invalid decode index TopK threshold contract");
+    return {{at::kInt,{scores.size(0),1+2*(scores.size(1)/32)}}};
+}
+Meta decode_topk_emit_metadata(const at::Stack& s) {
+    const auto meta=s.at(0).toTensor(),blocks=s.at(1).toTensor();
+    const auto requests=s.at(2).toTensor(),visible=s.at(3).toTensor();
+    const int64_t topk=s.at(4).toInt(),spb=s.at(5).toInt();
+    const int64_t meta_width=meta.size(1);
+    TORCH_CHECK(meta.scalar_type()==at::kInt&&meta.dim()==2&&meta.size(0)>=1&&
+        meta.size(0)<=64&&meta_width>=9&&(meta_width-1)%2==0&&(meta_width-1)/2<=256&&
+        blocks.scalar_type()==at::kInt&&blocks.dim()==2&&blocks.size(0)>=1&&blocks.size(1)>=1&&
+        requests.scalar_type()==at::kInt&&requests.dim()==1&&requests.numel()==meta.size(0)&&
+        visible.scalar_type()==at::kInt&&visible.dim()==1&&visible.numel()==meta.size(0)&&
+        (spb==64||spb==128)&&topk>=1&&topk<=512,
+        "Invalid decode index TopK emit contract");
+    for(unsigned i=0;i<4;++i){const auto t=s.at(i).toTensor();
+        TORCH_CHECK(t.is_contiguous()&&!t.requires_grad()&&t.device()==meta.device(),
+                    "Decode index TopK tensors must be contiguous on one device");}
+    return {{at::kInt,{meta.size(0),topk}}};
 }
 Meta metadata(unsigned mode,const at::Stack& s) {
     const bool score_mode=mode==0||mode==3;
@@ -95,6 +127,20 @@ const bool registered=[] {
         [](const at::Stack& s,size_t& bytes)->std::shared_ptr<void> {
             bytes=sizeof(ReduceParams);return std::make_shared<ReduceParams>(ReduceParams{int(s.at(3).toInt()),int(s.at(4).toInt())});
         });
+    habana::custom_op::registerUserCustomOp(decode_topk_threshold_schema,
+        decode_topk_threshold_schema+11,decode_topk_threshold_metadata,
+        [](const at::Stack& s,size_t& bytes)->std::shared_ptr<void> {
+            bytes=sizeof(DecodeTopkThresholdParams);
+            return std::make_shared<DecodeTopkThresholdParams>(DecodeTopkThresholdParams{
+                int(s.at(0).toTensor().size(1)),int(s.at(1).toInt())});
+        });
+    habana::custom_op::registerUserCustomOp(decode_topk_emit_schema,
+        decode_topk_emit_schema+11,decode_topk_emit_metadata,
+        [](const at::Stack& s,size_t& bytes)->std::shared_ptr<void> {
+            bytes=sizeof(DecodeTopkEmitParams);
+            return std::make_shared<DecodeTopkEmitParams>(DecodeTopkEmitParams{
+                int(s.at(0).toTensor().size(1)),int(s.at(4).toInt()),int(s.at(5).toInt())});
+        });
     return true;
 }();
 template<bool Fake,unsigned Mode> std::vector<at::Tensor> execute(const at::Stack& s) {
@@ -128,6 +174,21 @@ template<bool Fake> at::Tensor reduce(const at::Tensor& raw,const at::Tensor& we
     auto descriptor=habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(reduce_schema);
     return descriptor.execute({raw,weights,positions,ratio,local_heads}).at(0);
 }
+template<bool Fake> at::Tensor decode_topk_threshold(const at::Tensor& scores,int64_t topk) {
+    const auto meta=decode_topk_threshold_metadata({scores,topk});
+    if(Fake)return at::empty(meta[0].shape,scores.options().dtype(at::kInt));
+    TORCH_CHECK(registered&&scores.device().type()==at::kHPU);
+    auto descriptor=habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(decode_topk_threshold_schema);
+    return descriptor.execute({scores,topk}).at(0);
+}
+template<bool Fake> at::Tensor decode_topk_emit(const at::Tensor& meta,const at::Tensor& blocks,
+    const at::Tensor& requests,const at::Tensor& visible,int64_t topk,int64_t spb) {
+    const auto out_meta=decode_topk_emit_metadata({meta,blocks,requests,visible,topk,spb});
+    if(Fake)return at::empty(out_meta[0].shape,meta.options().dtype(at::kInt));
+    TORCH_CHECK(registered&&meta.device().type()==at::kHPU);
+    auto descriptor=habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(decode_topk_emit_schema);
+    return descriptor.execute({meta,blocks,requests,visible,topk,spb}).at(0);
+}
 }
 TORCH_LIBRARY_FRAGMENT(custom_op,m) {
     m.def("custom_deepseek_v41_index_scores_gaudi2(Tensor query, Tensor weights, Tensor cache, Tensor pages, Tensor position, Tensor candidates, int ratio, int reindex, int capacity, int local_heads=16) -> (Tensor, Tensor)");
@@ -135,6 +196,8 @@ TORCH_LIBRARY_FRAGMENT(custom_op,m) {
     m.def("custom_deepseek_v41_index_threshold_gaudi2(Tensor scores, Tensor position, int ratio, int reindex, int blocks, int variant=0) -> Tensor");
     m.def("custom_deepseek_v41_index_emit_gaudi2(Tensor scores, Tensor position, Tensor candidates, Tensor metadata, int ratio, int reindex, int blocks) -> Tensor");
     m.def("custom_deepseek_v41_index_reduce_bf16_gaudi2(Tensor raw_scores, Tensor weights, Tensor positions, int ratio, int local_heads=16) -> Tensor");
+    m.def("custom_deepseek_v41_decode_topk_threshold_gaudi2(Tensor scores, int topk) -> Tensor");
+    m.def("custom_deepseek_v41_decode_topk_emit_gaudi2(Tensor metadata, Tensor block_table, Tensor token_request, Tensor visible, int topk, int states_per_block) -> Tensor");
 }
 TORCH_LIBRARY_IMPL(custom_op,HPU,m) {
     m.impl("custom_deepseek_v41_index_scores_gaudi2",score<false>);
@@ -142,6 +205,8 @@ TORCH_LIBRARY_IMPL(custom_op,HPU,m) {
     m.impl("custom_deepseek_v41_index_threshold_gaudi2",threshold<false>);
     m.impl("custom_deepseek_v41_index_emit_gaudi2",emit<false>);
     m.impl("custom_deepseek_v41_index_reduce_bf16_gaudi2",reduce<false>);
+    m.impl("custom_deepseek_v41_decode_topk_threshold_gaudi2",decode_topk_threshold<false>);
+    m.impl("custom_deepseek_v41_decode_topk_emit_gaudi2",decode_topk_emit<false>);
 }
 TORCH_LIBRARY_IMPL(custom_op,Meta,m) {
     m.impl("custom_deepseek_v41_index_scores_gaudi2",score<true>);
@@ -149,4 +214,6 @@ TORCH_LIBRARY_IMPL(custom_op,Meta,m) {
     m.impl("custom_deepseek_v41_index_threshold_gaudi2",threshold<true>);
     m.impl("custom_deepseek_v41_index_emit_gaudi2",emit<true>);
     m.impl("custom_deepseek_v41_index_reduce_bf16_gaudi2",reduce<true>);
+    m.impl("custom_deepseek_v41_decode_topk_threshold_gaudi2",decode_topk_threshold<true>);
+    m.impl("custom_deepseek_v41_decode_topk_emit_gaudi2",decode_topk_emit<true>);
 }

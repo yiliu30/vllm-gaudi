@@ -23,11 +23,19 @@ from .linear import HpuV41Linear, HpuV41RMSNorm
 from .ops import apply_rope_tail, fake_fp4
 
 _FP32_INDEXER_MAX_WIDTH = int(os.environ.get("VLLM_HPU_DSV41_INDEXER_FP32_WIDTH", "8192"))
+_INDEXER_FUSED = os.environ.get("VLLM_HPU_DSV41_INDEXER_FUSED", "1").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
 
 _TPC_OP_LIBRARY_ENV = "VLLM_HPU_DSV41_TPC_ATTN_LIBRARY"
 _TPC_ENABLE_ENV = "VLLM_HPU_DSV41_TPC_ATTN"
 _DEFAULT_TPC_OP_LIBRARY = "/work/build_tpc/hpu_dsv41_attn_pt2.so"
 _TPC_KERNEL_DB_NAME = "libdeepseek_v4_gaudi2_kernels.so"
+_TPC_DECODE_TOPK_THRESHOLD_OP = "custom_deepseek_v41_decode_topk_threshold_gaudi2"
+_TPC_DECODE_TOPK_EMIT_OP = "custom_deepseek_v41_decode_topk_emit_gaudi2"
 _TPC_REQUIRED_OPS = (
     "custom_deepseek_v41_attention_norm_bf16_gaudi2",
     "custom_deepseek_v41_kv_norm_rope_bf16_gaudi2",
@@ -63,6 +71,10 @@ def _load_tpc_ops() -> Optional[dict]:
         if not callable(operation):
             return None
         resolved[name] = operation
+    for name in (_TPC_DECODE_TOPK_THRESHOLD_OP, _TPC_DECODE_TOPK_EMIT_OP):
+        operation = getattr(namespace, name, None)
+        if callable(operation):
+            resolved[name] = operation
     return resolved
 
 
@@ -449,6 +461,21 @@ class HpuV41Indexer(nn.Module):
         max_blocks = block_table.shape[1]
         bypass_candidates = width <= self.candidate_topk_blocks * self.candidate_block_size
         use_fp32 = width <= _FP32_INDEXER_MAX_WIDTH
+        fused_topk = (
+            _INDEXER_FUSED
+            and _TPC_OPS is not None
+            and _TPC_DECODE_TOPK_THRESHOLD_OP in _TPC_OPS
+            and _TPC_DECODE_TOPK_EMIT_OP in _TPC_OPS
+            and x.device.type == "hpu"
+            and bypass_candidates
+            and 512 <= width <= 8192
+            and width % 128 == 0
+            and self.topk_tokens <= 512
+            and self.states_per_block in (64, 128)
+            and block_table.dtype == torch.int32
+            and state.token_req.dtype == torch.int32
+            and visible.dtype == torch.int32
+        )
 
         states_per_block = self.states_per_block
         aligned = width % states_per_block == 0
@@ -539,11 +566,28 @@ class HpuV41Indexer(nn.Module):
                 cand = torch.where(top.values > -math.inf, top.indices, -1).to(torch.int32)
                 state.candidate_blocks[start:stop, :top_n].copy_(cand)
 
+            if (
+                fused_topk
+                and aligned
+                and t <= 64
+                and scores is not None
+                and scores.is_contiguous()
+            ):
+                top = min(self.topk_tokens, width)
+                metadata = _TPC_OPS[_TPC_DECODE_TOPK_THRESHOLD_OP](scores, top)
+                slots_out = _TPC_OPS[_TPC_DECODE_TOPK_EMIT_OP](
+                    metadata,
+                    block_table,
+                    state.token_req[start:stop],
+                    vis,
+                    top,
+                    self.states_per_block,
+                )
+                state.topk[start:stop, :top].copy_(slots_out)
+                continue
+
             idx, selected_scores, top = self._best_logical_indices(
-                scores,
-                vis,
-                None,
-                self.candidate_block_size,
+                scores, vis, None, self.candidate_block_size
             )
             valid = (idx < vis.unsqueeze(1)) & (selected_scores > -math.inf)
             safe_idx = idx.clamp(0, width - 1).long()
