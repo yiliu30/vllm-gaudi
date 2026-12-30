@@ -1445,7 +1445,9 @@ def trim_attn_metadata(metadata: HPUAttentionMetadataV1) -> object:
         'has_initial_states_p', 'last_chunk_indices_p', 'load_indices_tensor', 'store_indices_tensor',
         'query_start_loc', 'query_start_loc_p', 'padding_mask_flat', 'blocks_caching_range',
         'mamba_chunks_to_block_mapping', 'seqlens_offsets_for_blocks', 'image_seg_ids', 'indexer_block_index',
-        'mamba_spec_load_indices', 'mamba_spec_store_indices', 'mamba_spec_conv_offsets'
+        'mamba_spec_load_indices', 'mamba_spec_store_indices', 'mamba_spec_conv_offsets',
+        'v41_block_table', 'v41_context_lens', 'v41_query_lens', 'v41_req_slots', 'v41_ngram_ids',
+        'v41_query_lens_cpu', 'v41_context_lens_cpu'
     ])
     return attention_metadata
 
@@ -1541,6 +1543,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self.model_config = vllm_config.model_config
         # Kimi-K3 only behaviour is gated on this flag (computed once); every other model takes the upstream path.
         self.is_kimi_k3 = is_kimi_k3_model_config(self.model_config)
+        self.is_deepseek_v41 = getattr(self.model_config.hf_config, 'model_type', None) == 'deepseek_v41'
         self.cache_config = vllm_config.cache_config
         self.lora_config = vllm_config.lora_config
         self.load_config = vllm_config.load_config
@@ -1847,6 +1850,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         # Keep in int64 to avoid overflow with long context
         self.max_num_reqs = self.scheduler_config.max_num_seqs
+        self._v41_req_to_slot: dict[str, int] = {}
+        self._v41_slot_free_list: list[int] = list(range(max(1, self.max_num_reqs)))
         self.seq_lens = self._make_buffer(self.max_num_reqs, dtype=torch.int32)
 
         # Keep in int64 to avoid overflow with long context
@@ -2843,6 +2848,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 self._pending_placeholder_repair[req_id] = (sampled_token_ids_cpu, copy_ready_event,
                                                             req_id_to_row.get(req_id))
 
+        if self.is_deepseek_v41:
+            for req_id in sorted(scheduler_output.finished_req_ids):
+                v41_slot = self._v41_req_to_slot.pop(req_id, None)
+                if v41_slot is not None:
+                    self._v41_slot_free_list.append(v41_slot)
+
         # Free GDN compact base-slots for finished requests ONLY.
         # IMPORTANT: Do NOT free slots for unscheduled (temporarily paused
         # or preempted) requests — they may be rescheduled later with
@@ -3036,6 +3047,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     self._gdn_req_to_base_slot[req_id] = base_slot
                     logger.debug("GDN_COMPACT alloc req=%s base_slot=%d free_list_len=%d", req_id, base_slot,
                                  len(self._gdn_slot_free_list))
+
+        if self.is_deepseek_v41:
+            for req_id in req_ids_to_add:
+                if req_id not in self._v41_req_to_slot:
+                    if not self._v41_slot_free_list:
+                        raise RuntimeError("DeepSeek-V4.1 compressor slot pool exhausted")
+                    self._v41_req_to_slot[req_id] = self._v41_slot_free_list.pop()
 
         # Condense the batched states if there are empty indices.
         if removed_req_indices:
@@ -4348,6 +4366,64 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             seqlens_offsets_for_blocks = None
             mamba_chunks_to_block_mapping = None
 
+        v41_block_table_t = None
+        v41_context_lens_t = None
+        v41_query_lens_t = None
+        v41_req_slots_t = None
+        v41_ngram_ids_t = None
+        v41_query_lens_cpu = None
+        v41_context_lens_cpu = None
+        v41_allow_replay = None
+        if self.is_deepseek_v41:
+            if self.use_merged_prefill:
+                raise NotImplementedError("DeepSeek-V4.1 HPU does not support merged prefill")
+            full_blocks = [list(b) for b in contents.blocks]
+            v41_block_size = int(self.attn_block_size)
+            v41_ctx_blocks = max(0, int(target_blocks))
+            v41_query_blocks = (int(target_seq) + v41_block_size - 1) // v41_block_size
+            v41_bt_width = max(1, v41_ctx_blocks + v41_query_blocks)
+            v41_bt_rows = []
+            for blocks_row in full_blocks[:target_bs]:
+                if len(blocks_row) > v41_bt_width:
+                    raise RuntimeError(
+                        "DeepSeek-V4.1 prompt block table exceeds bucket width: "
+                        f"{len(blocks_row)} > {v41_bt_width}")
+                v41_bt_rows.append(list(blocks_row) + [0] * (v41_bt_width - len(blocks_row)))
+            while len(v41_bt_rows) < target_bs:
+                v41_bt_rows.append([0] * v41_bt_width)
+            v41_block_table_t = async_h2d_copy(v41_bt_rows, dtype=torch.int32)
+            req_slots_list = [-1] * target_bs
+            ngram_np = np.full((target_bs, target_seq, 4), -1, dtype=np.int32)
+            for b, req_id in enumerate(contents.req_ids):
+                qlen_b = int(query_lens[b])
+                ctx_b = int(context_lens[b])
+                if qlen_b <= 0:
+                    continue
+                row_idx = self.input_batch.req_id_to_index.get(req_id, -1)
+                if row_idx < 0:
+                    continue
+                req_slots_list[b] = self._v41_req_to_slot.get(req_id, -1)
+                hist = self.input_batch.token_ids_cpu[row_idx]
+                pos_b = np.arange(ctx_b, ctx_b + qlen_b, dtype=np.int64)
+                row_b = np.arange(qlen_b)
+                for r in range(4):
+                    idx = pos_b - r
+                    ngram_np[b, row_b, r] = np.where(idx >= 0, hist[np.maximum(idx, 0)], -1)
+            v41_context_lens_t = async_h2d_copy(context_lens, dtype=torch.int32)
+            v41_query_lens_t = async_h2d_copy(query_lens, dtype=torch.int32)
+            v41_req_slots_t = async_h2d_copy(req_slots_list, dtype=torch.int32)
+            v41_ngram_ids_t = torch.from_numpy(ngram_np)
+            v41_context_bucket = v41_ctx_blocks * v41_block_size
+            v41_context_lens_cpu = [v41_context_bucket] * target_bs
+            if self.use_prefix_caching:
+                v41_query_lens_cpu = [int(target_seq)] * target_bs
+            else:
+                v41_query_lens_cpu = [int(v) for v in query_lens]
+            prompt_logprobs = getattr(self.input_batch, "num_prompt_logprobs", None) or {}
+            v41_allow_replay = not any(
+                req_id in prompt_logprobs for req_id in contents.req_ids
+            )
+
         query_lens = async_h2d_copy(query_lens, dtype=torch.int32)
         token_ids = async_h2d_copy(token_ids, dtype=torch.int32)
         token_positions = async_h2d_copy(token_positions, dtype=torch.int32)
@@ -4390,7 +4466,15 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             mamba_chunks_to_block_mapping=mamba_chunks_to_block_mapping,
             seqlens_offsets_for_blocks=seqlens_offsets_for_blocks,
             window_block_list=window_context_blocks_t,
-            image_seg_ids=image_seg_ids_t)
+            image_seg_ids=image_seg_ids_t,
+            v41_block_table=v41_block_table_t,
+            v41_context_lens=v41_context_lens_t,
+            v41_query_lens=v41_query_lens_t,
+            v41_req_slots=v41_req_slots_t,
+            v41_ngram_ids=v41_ngram_ids_t,
+            v41_query_lens_cpu=v41_query_lens_cpu,
+            v41_context_lens_cpu=v41_context_lens_cpu,
+            v41_allow_replay=v41_allow_replay)
         return PrefillInputData(request_ids=[req_ids],
                                 prompt_lens=[query_lens],
                                 token_ids=[token_ids],
@@ -4435,6 +4519,23 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 self._create_dummy_prefill_batch_contents(num_pad_across_dp)
             merge_contents(dummy_prefill_input_batches[0], *dummy_prefill_input_batches[1:])
         return all_batches[0], dummy_prefill_input_batches[0] if dummy_prefill_input_batches else None
+
+    def _v41_decode_row_block_ladder(self) -> list[int]:
+        """Static per-row block-count ladder for DeepSeek-V4.1 decode buckets.
+
+        The HPU decode bucket's block dimension is the sum of block references over the
+        batch (non-contiguous paged attention). Quantising the actual longest per-row
+        block count to this ladder keeps the compiled block-table width and indexer
+        width static per ladder step without letting a bs > 1 batch over-estimate the
+        per-row context by the batch size.
+        """
+        max_blocks = max(
+            1, (int(self.max_model_len) + int(self.attn_block_size) - 1) // int(self.attn_block_size))
+        buckets = getattr(self.bucketing_manager, "decode_buckets", None) or []
+        ladder = sorted({int(b[2]) for b in buckets if 0 < int(b[2]) <= max_blocks})
+        if not ladder or ladder[-1] < max_blocks:
+            ladder.append(max_blocks)
+        return ladder
 
     def _create_decode_input_data(self,
                                   num_decodes,
@@ -4848,6 +4949,67 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             spec_decode_metadata = None
         logits_indices_device = async_h2d_copy(logits_indices, device=self.device)
 
+        v41_block_table_d = None
+        v41_context_lens_d = None
+        v41_query_lens_d = None
+        v41_req_slots_d = None
+        v41_ngram_ids_d = None
+        v41_query_lens_cpu = None
+        v41_context_lens_cpu = None
+        if self.is_deepseek_v41:
+            if num_tokens != 1:
+                raise NotImplementedError("DeepSeek-V4.1 HPU does not support speculative decode")
+            v41_max_blocks_per_req = max(
+                1, (int(self.max_model_len) + int(decode_block_size) - 1) // int(decode_block_size))
+            # Per-row block bound: the decode bucket's block dimension is the sum over the
+            # batch, so using it as the per-row context bound inflates the compiled indexer
+            # width by the batch size at bs > 1. Quantise the actual longest row to the
+            # decode bucket ladder instead (identical to the bucket value at bs == 1).
+            row_blocks = max((len(r) for r in block_tables_list[:num_decodes]), default=0)
+            row_ladder = self._v41_decode_row_block_ladder()
+            v41_row_bucket = next((v for v in row_ladder if v >= row_blocks), row_ladder[-1])
+            v41_bt_width = max(1, min(v41_max_blocks_per_req, v41_row_bucket))
+            bt_rows = []
+            for block_table_row in block_tables_list[:padded_batch_size]:
+                if len(block_table_row) > v41_bt_width:
+                    raise RuntimeError(
+                        "DeepSeek-V4.1 decode block table exceeds bucket width: "
+                        f"{len(block_table_row)} > {v41_bt_width}")
+                bt_rows.append(
+                    list(block_table_row) + [0] * (v41_bt_width - len(block_table_row)))
+            while len(bt_rows) < padded_batch_size:
+                bt_rows.append([0] * v41_bt_width)
+            v41_block_table_d = async_h2d_copy(bt_rows, dtype=torch.int32)
+            req_slots_d = []
+            ctx_d = []
+            ngram_np = np.full((padded_batch_size, num_tokens, 4), -1, dtype=np.int32)
+            pos_cpu_np = positions.numpy()
+            for i in range(num_decodes):
+                req_id = self.input_batch.req_ids[i] if i < len(self.input_batch.req_ids) else None
+                row_idx = self.input_batch.req_id_to_index.get(req_id, -1) if req_id is not None else -1
+                req_slots_d.append(self._v41_req_to_slot.get(req_id, -1) if req_id is not None else -1)
+                ctx_d.append(int(context_lens[i]))
+                if row_idx >= 0:
+                    hist = self.input_batch.token_ids_cpu[row_idx]
+                    for j in range(num_tokens):
+                        pos_j = int(pos_cpu_np[i, j])
+                        for r in range(4):
+                            src = pos_j - r
+                            ngram_np[i, j, r] = int(hist[src]) if src >= 0 else -1
+            while len(req_slots_d) < padded_batch_size:
+                req_slots_d.append(-1)
+            while len(ctx_d) < padded_batch_size:
+                ctx_d.append(0)
+            query_lens_d = [int(num_tokens_per_req[i]) if i < num_decodes else 0
+                            for i in range(padded_batch_size)]
+            v41_context_lens_d = async_h2d_copy(ctx_d, dtype=torch.int32)
+            v41_query_lens_d = async_h2d_copy(query_lens_d, dtype=torch.int32)
+            v41_req_slots_d = async_h2d_copy(req_slots_d, dtype=torch.int32)
+            v41_ngram_ids_d = torch.from_numpy(ngram_np)
+            v41_query_lens_cpu = [1] * padded_batch_size
+            v41_context_bucket = v41_bt_width * int(decode_block_size) - 1
+            v41_context_lens_cpu = [v41_context_bucket] * padded_batch_size
+
         attn_metadata = HPUAttentionMetadataV1.make_decode_metadata(
             block_list=block_list_device,
             block_usage=block_usage_device,
@@ -4870,6 +5032,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             mamba_spec_load_indices=mamba_spec_load_indices,
             mamba_spec_store_indices=mamba_spec_store_indices,
             mamba_spec_conv_offsets=mamba_spec_conv_offsets,
+            v41_block_table=v41_block_table_d,
+            v41_context_lens=v41_context_lens_d,
+            v41_query_lens=v41_query_lens_d,
+            v41_req_slots=v41_req_slots_d,
+            v41_ngram_ids=v41_ngram_ids_d,
+            v41_query_lens_cpu=v41_query_lens_cpu,
+            v41_context_lens_cpu=v41_context_lens_cpu,
         )
 
         return DecodeInputData(num_decodes=num_decodes,
@@ -8874,6 +9043,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 kv_caches[layer_name] = kv_caches[target_layer_name]
         assert layer_names == set(kv_caches.keys()), "Some layers are not correctly initialized"
         bind_kv_cache(kv_caches, self.vllm_config.compilation_config.static_forward_context, self.kv_caches)
+        resolve_kv_cache_aliases = getattr(self.get_model(), "resolve_kv_cache_aliases", None)
+        if resolve_kv_cache_aliases is not None:
+            resolve_kv_cache_aliases()
 
         # Attention block ids and decode block buckets are in kernel blocks of
         # attn_block_size. Under hybrid virtual block splitting the scheduler
@@ -9539,6 +9711,7 @@ class HPUAttentionMetadataProcessor:
         self.vllm_config = vllm_config
         self.block_size = vllm_config.cache_config.block_size
         self.dtype = vllm_config.model_config.dtype
+        self.is_deepseek_v41 = getattr(vllm_config.model_config.hf_config, 'model_type', None) == 'deepseek_v41'
         self.sliding_window = vllm_config.model_config.get_sliding_window()
         self.interleaved_sliding_window = (is_interleaved(vllm_config.model_config.hf_text_config)
                                            and self.sliding_window)
@@ -9893,6 +10066,9 @@ class HPUAttentionMetadataProcessor:
         Returns:
             Post-processed attention metadata with additional tensors
         """
+        if self.is_deepseek_v41:
+            # DeepSeek-V4.1 builds its own sparse masks inside the model.
+            return attn_metadata
         if attn_metadata.is_prompt:
             attn_metadata = self._set_attn_bias(attn_metadata, batch_size, seq_len, device, dtype)
             # Non-interleaved SWA otherwise passes window_size to FusedSDPA, which aligns the causal mask

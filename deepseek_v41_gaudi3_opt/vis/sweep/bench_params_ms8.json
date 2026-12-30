@@ -1,0 +1,9 @@
+[
+  {"_benchmark_name": "bs1_8k_1k", "random_input_len": 8192, "random_output_len": 1024, "num_prompts": 4, "max_concurrency": 1, "seed": 501},
+  {"_benchmark_name": "bs2_8k_1k", "random_input_len": 8192, "random_output_len": 1024, "num_prompts": 4, "max_concurrency": 2, "seed": 502},
+  {"_benchmark_name": "bs4_8k_1k", "random_input_len": 8192, "random_output_len": 1024, "num_prompts": 8, "max_concurrency": 4, "seed": 503},
+  {"_benchmark_name": "bs8_8k_1k", "random_input_len": 8192, "random_output_len": 1024, "num_prompts": 8, "max_concurrency": 8, "seed": 504},
+  {"_benchmark_name": "bs8_16k_512", "random_input_len": 16384, "random_output_len": 512, "num_prompts": 8, "max_concurrency": 8, "seed": 505},
+  {"_benchmark_name": "bs8_32k_512", "random_input_len": 32768, "random_output_len": 512, "num_prompts": 8, "max_concurrency": 8, "seed": 506},
+  {"_benchmark_name": "bs1_32k_512", "random_input_len": 32768, "random_output_len": 512, "num_prompts": 4, "max_concurrency": 1, "seed": 507}
+]

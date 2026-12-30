@@ -1,0 +1,13 @@
+diff --git a/csrc/deepseek_v4/host/entry_points.cpp b/csrc/deepseek_v4/host/entry_points.cpp
+index 8c4edb4..36f8ed7 100644
+--- a/csrc/deepseek_v4/host/entry_points.cpp
++++ b/csrc/deepseek_v4/host/entry_points.cpp
+@@ -439,7 +439,7 @@ tpc_lib_api::GlueCodeReturn GetKernelGuids(tpc_lib_api::DeviceId deviceId,
+     if (!kernelCount) return tpc_lib_api::GLUE_FAILED;
+     auto stock = stock_symbol<decltype(&GetKernelGuids)>("GetKernelGuids");
+     if (!stock) return tpc_lib_api::GLUE_FAILED;
+-    if (deviceId != tpc_lib_api::DEVICE_ID_GAUDI2) return stock(deviceId, kernelCount, guids);
++    if (deviceId != tpc_lib_api::DEVICE_ID_GAUDI2 && deviceId != tpc_lib_api::DEVICE_ID_GAUDI3) return stock(deviceId, kernelCount, guids);
+     uint32_t stock_count = 0;
+     auto status = stock(deviceId, &stock_count, nullptr);
+     if (status != tpc_lib_api::GLUE_SUCCESS) return status;
