@@ -29,6 +29,18 @@ _INDEXER_FUSED = os.environ.get("VLLM_HPU_DSV41_INDEXER_FUSED", "1").strip().low
     "yes",
     "on",
 )
+_INDEXER_FUSED2 = os.environ.get("VLLM_HPU_DSV41_INDEXER_FUSED2", "1").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+_INDEXER_REDUCE2 = os.environ.get("VLLM_HPU_DSV41_INDEXER_REDUCE2", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
 
 _TPC_OP_LIBRARY_ENV = "VLLM_HPU_DSV41_TPC_ATTN_LIBRARY"
 _TPC_ENABLE_ENV = "VLLM_HPU_DSV41_TPC_ATTN"
@@ -36,6 +48,12 @@ _DEFAULT_TPC_OP_LIBRARY = "/work/build_tpc/hpu_dsv41_attn_pt2.so"
 _TPC_KERNEL_DB_NAME = "libdeepseek_v4_gaudi2_kernels.so"
 _TPC_DECODE_TOPK_THRESHOLD_OP = "custom_deepseek_v41_decode_topk_threshold_gaudi2"
 _TPC_DECODE_TOPK_EMIT_OP = "custom_deepseek_v41_decode_topk_emit_gaudi2"
+_TPC_DECODE_TOPK_THRESHOLD2_OP = "custom_deepseek_v41_decode_topk_threshold2_gaudi2"
+_TPC_DECODE_TOPK_EMIT2_OP = "custom_deepseek_v41_decode_topk_emit2_gaudi2"
+_TPC_DECODE_INDEX_GATHER_F32_OP = "custom_deepseek_v41_decode_index_gather_f32_gaudi2"
+_TPC_DECODE_INDEX_GATHER_BF16_OP = "custom_deepseek_v41_decode_index_gather_bf16_gaudi2"
+_TPC_DECODE_INDEX_REDUCE_F32_OP = "custom_deepseek_v41_decode_index_reduce_f32_gaudi2"
+_TPC_DECODE_INDEX_REDUCE_BF16_OP = "custom_deepseek_v41_decode_index_reduce_bf16_gaudi2"
 _TPC_REQUIRED_OPS = (
     "custom_deepseek_v41_attention_norm_bf16_gaudi2",
     "custom_deepseek_v41_kv_norm_rope_bf16_gaudi2",
@@ -71,7 +89,16 @@ def _load_tpc_ops() -> Optional[dict]:
         if not callable(operation):
             return None
         resolved[name] = operation
-    for name in (_TPC_DECODE_TOPK_THRESHOLD_OP, _TPC_DECODE_TOPK_EMIT_OP):
+    for name in (
+        _TPC_DECODE_TOPK_THRESHOLD_OP,
+        _TPC_DECODE_TOPK_EMIT_OP,
+        _TPC_DECODE_TOPK_THRESHOLD2_OP,
+        _TPC_DECODE_TOPK_EMIT2_OP,
+        _TPC_DECODE_INDEX_GATHER_F32_OP,
+        _TPC_DECODE_INDEX_GATHER_BF16_OP,
+        _TPC_DECODE_INDEX_REDUCE_F32_OP,
+        _TPC_DECODE_INDEX_REDUCE_BF16_OP,
+    ):
         operation = getattr(namespace, name, None)
         if callable(operation):
             resolved[name] = operation
@@ -461,7 +488,22 @@ class HpuV41Indexer(nn.Module):
         max_blocks = block_table.shape[1]
         bypass_candidates = width <= self.candidate_topk_blocks * self.candidate_block_size
         use_fp32 = width <= _FP32_INDEXER_MAX_WIDTH
-        fused_topk = (
+        fused2_topk = (
+            _INDEXER_FUSED2
+            and _TPC_OPS is not None
+            and _TPC_DECODE_TOPK_THRESHOLD2_OP in _TPC_OPS
+            and _TPC_DECODE_TOPK_EMIT2_OP in _TPC_OPS
+            and x.device.type == "hpu"
+            and bypass_candidates
+            and 512 <= width <= 9216
+            and width % 128 == 0
+            and self.topk_tokens <= 512
+            and self.states_per_block in (64, 128)
+            and block_table.dtype == torch.int32
+            and state.token_req.dtype == torch.int32
+            and visible.dtype == torch.int32
+        )
+        p8_fused_topk = (
             _INDEXER_FUSED
             and _TPC_OPS is not None
             and _TPC_DECODE_TOPK_THRESHOLD_OP in _TPC_OPS
@@ -476,9 +518,45 @@ class HpuV41Indexer(nn.Module):
             and state.token_req.dtype == torch.int32
             and visible.dtype == torch.int32
         )
+        fused_topk = fused2_topk or p8_fused_topk
+        fused_threshold_op = (
+            _TPC_OPS[_TPC_DECODE_TOPK_THRESHOLD2_OP]
+            if fused2_topk
+            else _TPC_OPS[_TPC_DECODE_TOPK_THRESHOLD_OP]
+            if p8_fused_topk
+            else None
+        )
+        fused_emit_op = (
+            _TPC_OPS[_TPC_DECODE_TOPK_EMIT2_OP]
+            if fused2_topk
+            else _TPC_OPS[_TPC_DECODE_TOPK_EMIT_OP]
+            if p8_fused_topk
+            else None
+        )
 
         states_per_block = self.states_per_block
         aligned = width % states_per_block == 0
+        fused_gather_op = None
+        fused_reduce_op = None
+        if (
+            fused2_topk
+            and aligned
+            and width <= 9216
+        ):
+            gather_key = (
+                _TPC_DECODE_INDEX_GATHER_F32_OP
+                if use_fp32
+                else _TPC_DECODE_INDEX_GATHER_BF16_OP
+            )
+            reduce_key = (
+                _TPC_DECODE_INDEX_REDUCE_F32_OP
+                if use_fp32
+                else _TPC_DECODE_INDEX_REDUCE_BF16_OP
+            )
+            if gather_key in _TPC_OPS:
+                fused_gather_op = _TPC_OPS[gather_key]
+                if _INDEXER_REDUCE2 and reduce_key in _TPC_OPS:
+                    fused_reduce_op = _TPC_OPS[reduce_key]
         j_all = None if aligned else torch.arange(width, device=device, dtype=torch.int64)
         for start in range(0, n_tokens, tile_q):
             stop = min(start + tile_q, n_tokens)
@@ -504,53 +582,88 @@ class HpuV41Indexer(nn.Module):
             slot_tile = None
             blk_tile = None
             valid_tile = None
-            if aligned:
-                n_blocks = width // states_per_block
-                block_ids = torch.arange(n_blocks, device=device, dtype=torch.long)
-                blk_tile = block_table[treq.unsqueeze(1), block_ids.unsqueeze(0)]
-                local_offsets = torch.arange(
-                    states_per_block, device=device, dtype=torch.int32
-                )
-                slot_tile = (
-                    blk_tile.unsqueeze(-1) * 128 + local_offsets.view(1, 1, states_per_block)
-                ).reshape(t, width)
-                safe_slot_tile = slot_tile.clamp_min(0)
-                logical_visible = (
-                    torch.arange(width, device=device, dtype=torch.int32).unsqueeze(0)
-                    < vis.unsqueeze(1)
-                )
-                valid_tile = logical_visible & (
-                    blk_tile.unsqueeze(-1) > 0
-                ).expand(t, n_blocks, states_per_block).reshape(t, width)
-
-            for k0 in range(0, width, key_chunk):
-                k1 = min(k0 + key_chunk, width)
-                if aligned:
-                    keys = k_cache[safe_slot_tile[:, k0:k1]]
-                    valid_col = valid_tile[:, k0:k1]
-                else:
-                    jj = j_all[k0:k1]
-                    blk_idx = jj // states_per_block
-                    local = jj % states_per_block
-                    blk = block_table[
-                        treq.unsqueeze(1), blk_idx.clamp_max(max_blocks - 1).unsqueeze(0)
-                    ]
-                    slot = blk * 128 + local.unsqueeze(0)
-                    keys = k_cache[slot.clamp_min(0)]
-                    valid_col = (jj.unsqueeze(0) < vis.unsqueeze(1)) & (blk > 0)
+            if fused_gather_op is not None and t <= 64:
+                req_tile = state.token_req[start:stop]
                 if use_fp32:
-                    keys = keys.float()
-                part = torch.matmul(q_tile, keys.transpose(1, 2))
-                part = torch.relu(part).float()
-                part.mul_(w_tile)
-                part = part.sum(dim=1)
-                part = part.masked_fill(~valid_col, -math.inf)
-                if k0 == 0 and k1 == width:
-                    scores = part
+                    keys = fused_gather_op(
+                        k_cache, block_table, req_tile, width, states_per_block
+                    )
                 else:
-                    if scores is None:
-                        scores = torch.empty((t, width), dtype=torch.float32, device=device)
-                    scores[:, k0:k1] = part
+                    keys = fused_gather_op(
+                        k_cache.view(torch.int32),
+                        block_table,
+                        req_tile,
+                        width,
+                        states_per_block,
+                    )
+                    keys = keys.view(torch.bfloat16)
+                part = torch.matmul(q_tile, keys.transpose(1, 2))
+                if fused_reduce_op is not None:
+                    scores = fused_reduce_op(
+                        part,
+                        weights[start:stop],
+                        block_table,
+                        req_tile,
+                        vis,
+                        width,
+                        states_per_block,
+                    )
+                else:
+                    part = torch.relu(part).float()
+                    part.mul_(w_tile)
+                    scores = part.sum(dim=1)
+            else:
+                if aligned:
+                    n_blocks = width // states_per_block
+                    block_ids = torch.arange(n_blocks, device=device, dtype=torch.long)
+                    blk_tile = block_table[treq.unsqueeze(1), block_ids.unsqueeze(0)]
+                    local_offsets = torch.arange(
+                        states_per_block, device=device, dtype=torch.int32
+                    )
+                    slot_tile = (
+                        blk_tile.unsqueeze(-1) * 128
+                        + local_offsets.view(1, 1, states_per_block)
+                    ).reshape(t, width)
+                    safe_slot_tile = slot_tile.clamp_min(0)
+                    logical_visible = (
+                        torch.arange(width, device=device, dtype=torch.int32).unsqueeze(0)
+                        < vis.unsqueeze(1)
+                    )
+                    valid_tile = logical_visible & (
+                        blk_tile.unsqueeze(-1) > 0
+                    ).expand(t, n_blocks, states_per_block).reshape(t, width)
+
+                for k0 in range(0, width, key_chunk):
+                    k1 = min(k0 + key_chunk, width)
+                    if aligned:
+                        keys = k_cache[safe_slot_tile[:, k0:k1]]
+                        valid_col = valid_tile[:, k0:k1]
+                    else:
+                        jj = j_all[k0:k1]
+                        blk_idx = jj // states_per_block
+                        local = jj % states_per_block
+                        blk = block_table[
+                            treq.unsqueeze(1),
+                            blk_idx.clamp_max(max_blocks - 1).unsqueeze(0),
+                        ]
+                        slot = blk * 128 + local.unsqueeze(0)
+                        keys = k_cache[slot.clamp_min(0)]
+                        valid_col = (jj.unsqueeze(0) < vis.unsqueeze(1)) & (blk > 0)
+                    if use_fp32:
+                        keys = keys.float()
+                    part = torch.matmul(q_tile, keys.transpose(1, 2))
+                    part = torch.relu(part).float()
+                    part.mul_(w_tile)
+                    part = part.sum(dim=1)
+                    part = part.masked_fill(~valid_col, -math.inf)
+                    if k0 == 0 and k1 == width:
+                        scores = part
+                    else:
+                        if scores is None:
+                            scores = torch.empty(
+                                (t, width), dtype=torch.float32, device=device
+                            )
+                        scores[:, k0:k1] = part
 
             if self.is_candidate_source and not bypass_candidates and self.candidate_block_size > 0:
                 cbs = self.candidate_block_size
@@ -574,8 +687,18 @@ class HpuV41Indexer(nn.Module):
                 and scores.is_contiguous()
             ):
                 top = min(self.topk_tokens, width)
-                metadata = _TPC_OPS[_TPC_DECODE_TOPK_THRESHOLD_OP](scores, top)
-                slots_out = _TPC_OPS[_TPC_DECODE_TOPK_EMIT_OP](
+                if fused2_topk:
+                    metadata = fused_threshold_op(
+                        scores,
+                        block_table,
+                        state.token_req[start:stop],
+                        vis,
+                        top,
+                        self.states_per_block,
+                    )
+                else:
+                    metadata = fused_threshold_op(scores, top)
+                slots_out = fused_emit_op(
                     metadata,
                     block_table,
                     state.token_req[start:stop],

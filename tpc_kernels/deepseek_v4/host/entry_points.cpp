@@ -32,6 +32,12 @@ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVE
 #include "deepseek_v41_index_keys_gaudi2.hpp"
 #include "deepseek_v41_decode_topk_threshold_gaudi2.hpp"
 #include "deepseek_v41_decode_topk_emit_gaudi2.hpp"
+#include "deepseek_v41_decode_topk_threshold2_gaudi2.hpp"
+#include "deepseek_v41_decode_topk_emit2_gaudi2.hpp"
+#include "deepseek_v41_decode_index_gather_f32_gaudi2.hpp"
+#include "deepseek_v41_decode_index_gather_bf16_gaudi2.hpp"
+#include "deepseek_v41_decode_index_reduce_f32_gaudi2.hpp"
+#include "deepseek_v41_decode_index_reduce_bf16_gaudi2.hpp"
 #include "deepseek_v41_prefill_main_decode_gaudi2.hpp"
 #include "deepseek_v41_candidate_gather_gaudi2.hpp"
 #include "deepseek_v41_prefill_flash_gaudi2.hpp"
@@ -374,6 +380,12 @@ enum KernelIndex {
     GAUDI2_KERNEL_DEEPSEEK_V41_SAMPLING_SELECT,
     GAUDI2_KERNEL_DEEPSEEK_V41_DECODE_TOPK_THRESHOLD,
     GAUDI2_KERNEL_DEEPSEEK_V41_DECODE_TOPK_EMIT,
+    GAUDI2_KERNEL_DEEPSEEK_V41_DECODE_TOPK_THRESHOLD2,
+    GAUDI2_KERNEL_DEEPSEEK_V41_DECODE_TOPK_EMIT2,
+    GAUDI2_KERNEL_DEEPSEEK_V41_DECODE_INDEX_GATHER_F32,
+    GAUDI2_KERNEL_DEEPSEEK_V41_DECODE_INDEX_GATHER_BF16,
+    GAUDI2_KERNEL_DEEPSEEK_V41_DECODE_INDEX_REDUCE_F32,
+    GAUDI2_KERNEL_DEEPSEEK_V41_DECODE_INDEX_REDUCE_BF16,
     KERNEL_COUNT
 };
 
@@ -650,6 +662,18 @@ tpc_lib_api::GlueCodeReturn GetKernelGuids(tpc_lib_api::DeviceId deviceId,
                 DeepseekV41DecodeTopkThresholdGaudi2::name);
     std::strcpy(guids[GAUDI2_KERNEL_DEEPSEEK_V41_DECODE_TOPK_EMIT].name,
                 DeepseekV41DecodeTopkEmitGaudi2::name);
+    std::strcpy(guids[GAUDI2_KERNEL_DEEPSEEK_V41_DECODE_TOPK_THRESHOLD2].name,
+                DeepseekV41DecodeTopkThreshold2Gaudi2::name);
+    std::strcpy(guids[GAUDI2_KERNEL_DEEPSEEK_V41_DECODE_TOPK_EMIT2].name,
+                DeepseekV41DecodeTopkEmit2Gaudi2::name);
+    std::strcpy(guids[GAUDI2_KERNEL_DEEPSEEK_V41_DECODE_INDEX_GATHER_F32].name,
+                DeepseekV41DecodeIndexGatherF32Gaudi2::name);
+    std::strcpy(guids[GAUDI2_KERNEL_DEEPSEEK_V41_DECODE_INDEX_GATHER_BF16].name,
+                DeepseekV41DecodeIndexGatherBF16Gaudi2::name);
+    std::strcpy(guids[GAUDI2_KERNEL_DEEPSEEK_V41_DECODE_INDEX_REDUCE_F32].name,
+                DeepseekV41DecodeIndexReduceF32Gaudi2::name);
+    std::strcpy(guids[GAUDI2_KERNEL_DEEPSEEK_V41_DECODE_INDEX_REDUCE_BF16].name,
+                DeepseekV41DecodeIndexReduceBF16Gaudi2::name);
     std::strcpy(guids[GAUDI2_KERNEL_DEEPSEEK_V41_INDEX_KEYS].name,
                 DeepseekV41IndexKeysGaudi2::name);
     std::strcpy(guids[GAUDI2_KERNEL_DEEPSEEK_V41_INDEX_KEYS_TILED].name,
@@ -1651,6 +1675,18 @@ tpc_lib_api::GlueCodeReturn InstantiateTpcKernel(tpc_lib_api::HabanaKernelParams
         return DeepseekV41DecodeTopkThresholdGaudi2().GetGcDefinitions(params,instance);
     if(std::strcmp(params->guid.name,DeepseekV41DecodeTopkEmitGaudi2::name)==0)
         return DeepseekV41DecodeTopkEmitGaudi2().GetGcDefinitions(params,instance);
+    if(std::strcmp(params->guid.name,DeepseekV41DecodeTopkThreshold2Gaudi2::name)==0)
+        return DeepseekV41DecodeTopkThreshold2Gaudi2().GetGcDefinitions(params,instance);
+    if(std::strcmp(params->guid.name,DeepseekV41DecodeTopkEmit2Gaudi2::name)==0)
+        return DeepseekV41DecodeTopkEmit2Gaudi2().GetGcDefinitions(params,instance);
+    if(std::strcmp(params->guid.name,DeepseekV41DecodeIndexGatherF32Gaudi2::name)==0)
+        return DeepseekV41DecodeIndexGatherF32Gaudi2().GetGcDefinitions(params,instance);
+    if(std::strcmp(params->guid.name,DeepseekV41DecodeIndexGatherBF16Gaudi2::name)==0)
+        return DeepseekV41DecodeIndexGatherBF16Gaudi2().GetGcDefinitions(params,instance);
+    if(std::strcmp(params->guid.name,DeepseekV41DecodeIndexReduceF32Gaudi2::name)==0)
+        return DeepseekV41DecodeIndexReduceF32Gaudi2().GetGcDefinitions(params,instance);
+    if(std::strcmp(params->guid.name,DeepseekV41DecodeIndexReduceBF16Gaudi2::name)==0)
+        return DeepseekV41DecodeIndexReduceBF16Gaudi2().GetGcDefinitions(params,instance);
     if (std::strcmp(params->guid.name, DeepseekV41IndexKeysGaudi2::tiled_name) == 0)
         return DeepseekV41IndexKeysGaudi2(true).GetGcDefinitions(params, instance);
     if (std::strcmp(params->guid.name, DeepseekV41SelectedPackedMlaGaudi2::name) == 0)

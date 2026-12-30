@@ -15,8 +15,27 @@ constexpr auto decode_topk_threshold_schema =
     "custom_op::custom_deepseek_v41_decode_topk_threshold_gaudi2";
 constexpr auto decode_topk_emit_schema =
     "custom_op::custom_deepseek_v41_decode_topk_emit_gaudi2";
+constexpr auto decode_topk_threshold2_schema =
+    "custom_op::custom_deepseek_v41_decode_topk_threshold2_gaudi2";
+constexpr auto decode_topk_emit2_schema =
+    "custom_op::custom_deepseek_v41_decode_topk_emit2_gaudi2";
+constexpr auto decode_index_gather_f32_schema =
+    "custom_op::custom_deepseek_v41_decode_index_gather_f32_gaudi2";
+constexpr auto decode_index_gather_bf16_schema =
+    "custom_op::custom_deepseek_v41_decode_index_gather_bf16_gaudi2";
+constexpr auto decode_index_reduce_f32_schema =
+    "custom_op::custom_deepseek_v41_decode_index_reduce_f32_gaudi2";
+constexpr auto decode_index_reduce_bf16_schema =
+    "custom_op::custom_deepseek_v41_decode_index_reduce_bf16_gaudi2";
 struct DecodeTopkThresholdParams {int width,topk;};
+struct DecodeTopkThreshold2Params {int width,topk,spb,workers;};
 struct DecodeTopkEmitParams {int meta_width,topk,spb;};
+struct DecodeTopkEmit2Params {int meta_width,topk,spb,workers;};
+struct DecodeIndexParams {int width,spb;};
+int emit_workers(int64_t batch) {
+    (void)batch;
+    return 24;
+}
 Meta reduce_metadata(const at::Stack& s) {
     const auto raw=s.at(0).toTensor(),weights=s.at(1).toTensor(),positions=s.at(2).toTensor();
     const int64_t ratio=s.at(3).toInt(),local_heads=s.at(4).toInt(),batch=raw.size(0),rows=raw.size(2);
@@ -55,6 +74,80 @@ Meta decode_topk_emit_metadata(const at::Stack& s) {
         TORCH_CHECK(t.is_contiguous()&&!t.requires_grad()&&t.device()==meta.device(),
                     "Decode index TopK tensors must be contiguous on one device");}
     return {{at::kInt,{meta.size(0),topk}}};
+}
+Meta decode_topk_threshold2_metadata(const at::Stack& s) {
+    const auto scores=s.at(0).toTensor();
+    const auto blocks=s.at(1).toTensor(),requests=s.at(2).toTensor();
+    const auto visible=s.at(3).toTensor();
+    const int64_t topk=s.at(4).toInt(),spb=s.at(5).toInt();
+    TORCH_CHECK(scores.scalar_type()==at::kFloat&&scores.dim()==2&&scores.size(0)>=1&&
+        scores.size(0)<=64&&scores.size(1)>=128&&scores.size(1)<=9216&&scores.size(1)%128==0&&
+        topk>=1&&topk<=512&&topk<=scores.size(1)&&
+        blocks.scalar_type()==at::kInt&&blocks.dim()==2&&blocks.size(0)>=1&&blocks.size(1)>=1&&
+        requests.scalar_type()==at::kInt&&requests.dim()==1&&requests.numel()==scores.size(0)&&
+        visible.scalar_type()==at::kInt&&visible.dim()==1&&visible.numel()==scores.size(0)&&
+        (spb==64||spb==128)&&scores.size(1)%spb==0,
+        "Invalid decode index TopK threshold2 contract");
+    for(unsigned i=0;i<4;++i){const auto t=s.at(i).toTensor();
+        TORCH_CHECK(t.is_contiguous()&&!t.requires_grad()&&t.device()==scores.device(),
+                    "Decode index TopK threshold2 tensors must be contiguous on one device");}
+    const int64_t workers=emit_workers(scores.size(0));
+    return {{at::kInt,{scores.size(0),1+2*(scores.size(1)/32)+2*workers}}};
+}
+Meta decode_topk_emit2_metadata(const at::Stack& s) {
+    const auto meta=s.at(0).toTensor(),blocks=s.at(1).toTensor();
+    const auto requests=s.at(2).toTensor(),visible=s.at(3).toTensor();
+    const int64_t topk=s.at(4).toInt(),spb=s.at(5).toInt();
+    const int64_t meta_width=meta.size(1);
+    const int64_t workers=emit_workers(meta.size(0));
+    TORCH_CHECK(meta.scalar_type()==at::kInt&&meta.dim()==2&&meta.size(0)>=1&&
+        meta.size(0)<=64&&meta_width>=1+8+2*workers&&
+        (meta_width-1-2*workers)%2==0&&(meta_width-1-2*workers)/2<=288&&
+        blocks.scalar_type()==at::kInt&&blocks.dim()==2&&blocks.size(0)>=1&&blocks.size(1)>=1&&
+        requests.scalar_type()==at::kInt&&requests.dim()==1&&requests.numel()==meta.size(0)&&
+        visible.scalar_type()==at::kInt&&visible.dim()==1&&visible.numel()==meta.size(0)&&
+        (spb==64||spb==128)&&topk>=1&&topk<=512,
+        "Invalid decode index TopK emit2 contract");
+    for(unsigned i=0;i<4;++i){const auto t=s.at(i).toTensor();
+        TORCH_CHECK(t.is_contiguous()&&!t.requires_grad()&&t.device()==meta.device(),
+                    "Decode index TopK emit2 tensors must be contiguous on one device");}
+    return {{at::kInt,{meta.size(0),topk}}};
+}
+Meta decode_index_gather_metadata(const at::Stack& s,at::ScalarType out_type,
+                                  int64_t out_width,bool cache_pairs=false) {
+    const auto cache=s.at(0).toTensor(),blocks=s.at(1).toTensor();
+    const auto requests=s.at(2).toTensor();
+    const int64_t width=s.at(3).toInt(),spb=s.at(4).toInt();
+    TORCH_CHECK(cache.scalar_type()==(cache_pairs?at::kInt:at::kBFloat16)&&cache.dim()==2&&
+        cache.size(0)>=1&&cache.size(1)==(cache_pairs?64:128)&&
+        blocks.scalar_type()==at::kInt&&blocks.dim()==2&&blocks.size(0)>=1&&blocks.size(1)>=1&&
+        requests.scalar_type()==at::kInt&&requests.dim()==1&&requests.size(0)>=1&&
+        requests.size(0)<=64&&width>=128&&width<=9216&&width%128==0&&
+        (spb==64||spb==128)&&width%spb==0,
+        "Invalid decode index gather contract");
+    for(unsigned i=0;i<3;++i){const auto t=s.at(i).toTensor();
+        TORCH_CHECK(t.is_contiguous()&&!t.requires_grad()&&t.device()==cache.device(),
+                    "Decode index gather tensors must be contiguous on one device");}
+    return {{out_type,{requests.size(0),width,out_width}}};
+}
+Meta decode_index_reduce_metadata(const at::Stack& s,at::ScalarType in_type) {
+    const auto part=s.at(0).toTensor(),weights=s.at(1).toTensor();
+    const auto blocks=s.at(2).toTensor(),requests=s.at(3).toTensor();
+    const auto visible=s.at(4).toTensor();
+    const int64_t width=s.at(5).toInt(),spb=s.at(6).toInt();
+    const int64_t batch=part.size(0);
+    TORCH_CHECK(part.scalar_type()==in_type&&part.dim()==3&&batch>=1&&batch<=64&&
+        part.size(1)==32&&part.size(2)==width&&width>=128&&width<=9216&&width%128==0&&
+        (spb==64||spb==128)&&width%spb==0&&
+        weights.scalar_type()==at::kFloat&&weights.sizes()==at::IntArrayRef({batch,32})&&
+        blocks.scalar_type()==at::kInt&&blocks.dim()==2&&blocks.size(0)>=1&&blocks.size(1)>=1&&
+        requests.scalar_type()==at::kInt&&requests.sizes()==at::IntArrayRef({batch})&&
+        visible.scalar_type()==at::kInt&&visible.sizes()==at::IntArrayRef({batch}),
+        "Invalid decode index reduce contract");
+    for(unsigned i=0;i<5;++i){const auto t=s.at(i).toTensor();
+        TORCH_CHECK(t.is_contiguous()&&!t.requires_grad()&&t.device()==part.device(),
+                    "Decode index reduce tensors must be contiguous on one device");}
+    return {{at::kFloat,{batch,width}}};
 }
 Meta metadata(unsigned mode,const at::Stack& s) {
     const bool score_mode=mode==0||mode==3;
@@ -141,6 +234,54 @@ const bool registered=[] {
             return std::make_shared<DecodeTopkEmitParams>(DecodeTopkEmitParams{
                 int(s.at(0).toTensor().size(1)),int(s.at(4).toInt()),int(s.at(5).toInt())});
         });
+    habana::custom_op::registerUserCustomOp(decode_topk_threshold2_schema,
+        decode_topk_threshold2_schema+11,decode_topk_threshold2_metadata,
+        [](const at::Stack& s,size_t& bytes)->std::shared_ptr<void> {
+            bytes=sizeof(DecodeTopkThreshold2Params);
+            return std::make_shared<DecodeTopkThreshold2Params>(DecodeTopkThreshold2Params{
+                int(s.at(0).toTensor().size(1)),int(s.at(4).toInt()),int(s.at(5).toInt()),
+                emit_workers(s.at(0).toTensor().size(0))});
+        });
+    habana::custom_op::registerUserCustomOp(decode_topk_emit2_schema,
+        decode_topk_emit2_schema+11,decode_topk_emit2_metadata,
+        [](const at::Stack& s,size_t& bytes)->std::shared_ptr<void> {
+            bytes=sizeof(DecodeTopkEmit2Params);
+            return std::make_shared<DecodeTopkEmit2Params>(DecodeTopkEmit2Params{
+                int(s.at(0).toTensor().size(1)),int(s.at(4).toInt()),int(s.at(5).toInt()),
+                emit_workers(s.at(0).toTensor().size(0))});
+        });
+    habana::custom_op::registerUserCustomOp(decode_index_gather_f32_schema,
+        decode_index_gather_f32_schema+11,
+        [](const at::Stack& s){return decode_index_gather_metadata(s,at::kFloat,128);},
+        [](const at::Stack& s,size_t& bytes)->std::shared_ptr<void> {
+            bytes=sizeof(DecodeIndexParams);
+            return std::make_shared<DecodeIndexParams>(DecodeIndexParams{
+                int(s.at(3).toInt()),int(s.at(4).toInt())});
+        });
+    habana::custom_op::registerUserCustomOp(decode_index_gather_bf16_schema,
+        decode_index_gather_bf16_schema+11,
+        [](const at::Stack& s){return decode_index_gather_metadata(s,at::kInt,64,true);},
+        [](const at::Stack& s,size_t& bytes)->std::shared_ptr<void> {
+            bytes=sizeof(DecodeIndexParams);
+            return std::make_shared<DecodeIndexParams>(DecodeIndexParams{
+                int(s.at(3).toInt()),int(s.at(4).toInt())});
+        });
+    habana::custom_op::registerUserCustomOp(decode_index_reduce_f32_schema,
+        decode_index_reduce_f32_schema+11,
+        [](const at::Stack& s){return decode_index_reduce_metadata(s,at::kFloat);},
+        [](const at::Stack& s,size_t& bytes)->std::shared_ptr<void> {
+            bytes=sizeof(DecodeIndexParams);
+            return std::make_shared<DecodeIndexParams>(DecodeIndexParams{
+                int(s.at(5).toInt()),int(s.at(6).toInt())});
+        });
+    habana::custom_op::registerUserCustomOp(decode_index_reduce_bf16_schema,
+        decode_index_reduce_bf16_schema+11,
+        [](const at::Stack& s){return decode_index_reduce_metadata(s,at::kBFloat16);},
+        [](const at::Stack& s,size_t& bytes)->std::shared_ptr<void> {
+            bytes=sizeof(DecodeIndexParams);
+            return std::make_shared<DecodeIndexParams>(DecodeIndexParams{
+                int(s.at(5).toInt()),int(s.at(6).toInt())});
+        });
     return true;
 }();
 template<bool Fake,unsigned Mode> std::vector<at::Tensor> execute(const at::Stack& s) {
@@ -189,6 +330,55 @@ template<bool Fake> at::Tensor decode_topk_emit(const at::Tensor& meta,const at:
     auto descriptor=habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(decode_topk_emit_schema);
     return descriptor.execute({meta,blocks,requests,visible,topk,spb}).at(0);
 }
+template<bool Fake> at::Tensor decode_topk_threshold2(const at::Tensor& scores,
+    const at::Tensor& blocks,const at::Tensor& requests,const at::Tensor& visible,
+    int64_t topk,int64_t spb) {
+    const auto meta=decode_topk_threshold2_metadata({scores,blocks,requests,visible,topk,spb});
+    if(Fake)return at::empty(meta[0].shape,scores.options().dtype(at::kInt));
+    TORCH_CHECK(registered&&scores.device().type()==at::kHPU);
+    auto descriptor=habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(decode_topk_threshold2_schema);
+    return descriptor.execute({scores,blocks,requests,visible,topk,spb}).at(0);
+}
+template<bool Fake> at::Tensor decode_topk_emit2(const at::Tensor& meta,const at::Tensor& blocks,
+    const at::Tensor& requests,const at::Tensor& visible,int64_t topk,int64_t spb) {
+    const auto out_meta=decode_topk_emit2_metadata({meta,blocks,requests,visible,topk,spb});
+    if(Fake)return at::empty(out_meta[0].shape,meta.options().dtype(at::kInt));
+    TORCH_CHECK(registered&&meta.device().type()==at::kHPU);
+    auto descriptor=habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(decode_topk_emit2_schema);
+    return descriptor.execute({meta,blocks,requests,visible,topk,spb}).at(0);
+}
+template<bool Fake,bool F32,bool Reduce> at::Tensor decode_index_op(const at::Stack& s) {
+    const auto in_type=F32?at::kFloat:at::kBFloat16;
+    const auto out_type=Reduce?at::kFloat:(F32?at::kFloat:at::kInt);
+    const int64_t out_width=(!Reduce&&!F32)?64:128;
+    const auto meta=Reduce?decode_index_reduce_metadata(s,in_type)
+                         :decode_index_gather_metadata(s,out_type,out_width,!F32);
+    const auto& x=s.at(0).toTensor();
+    if(Fake)return at::empty(meta[0].shape,x.options().dtype(out_type));
+    TORCH_CHECK(registered&&x.device().type()==at::kHPU);
+    const auto* schema=Reduce?(F32?decode_index_reduce_f32_schema:decode_index_reduce_bf16_schema)
+                              :(F32?decode_index_gather_f32_schema:decode_index_gather_bf16_schema);
+    auto descriptor=habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(schema);
+    return descriptor.execute(s).at(0);
+}
+template<bool Fake> at::Tensor decode_index_gather_f32(const at::Tensor& cache,
+    const at::Tensor& blocks,const at::Tensor& requests,int64_t width,int64_t spb) {
+    return decode_index_op<Fake,true,false>({cache,blocks,requests,width,spb});
+}
+template<bool Fake> at::Tensor decode_index_gather_bf16(const at::Tensor& cache,
+    const at::Tensor& blocks,const at::Tensor& requests,int64_t width,int64_t spb) {
+    return decode_index_op<Fake,false,false>({cache,blocks,requests,width,spb});
+}
+template<bool Fake> at::Tensor decode_index_reduce_f32(const at::Tensor& part,
+    const at::Tensor& weights,const at::Tensor& blocks,const at::Tensor& requests,
+    const at::Tensor& visible,int64_t width,int64_t spb) {
+    return decode_index_op<Fake,true,true>({part,weights,blocks,requests,visible,width,spb});
+}
+template<bool Fake> at::Tensor decode_index_reduce_bf16(const at::Tensor& part,
+    const at::Tensor& weights,const at::Tensor& blocks,const at::Tensor& requests,
+    const at::Tensor& visible,int64_t width,int64_t spb) {
+    return decode_index_op<Fake,false,true>({part,weights,blocks,requests,visible,width,spb});
+}
 }
 TORCH_LIBRARY_FRAGMENT(custom_op,m) {
     m.def("custom_deepseek_v41_index_scores_gaudi2(Tensor query, Tensor weights, Tensor cache, Tensor pages, Tensor position, Tensor candidates, int ratio, int reindex, int capacity, int local_heads=16) -> (Tensor, Tensor)");
@@ -198,6 +388,12 @@ TORCH_LIBRARY_FRAGMENT(custom_op,m) {
     m.def("custom_deepseek_v41_index_reduce_bf16_gaudi2(Tensor raw_scores, Tensor weights, Tensor positions, int ratio, int local_heads=16) -> Tensor");
     m.def("custom_deepseek_v41_decode_topk_threshold_gaudi2(Tensor scores, int topk) -> Tensor");
     m.def("custom_deepseek_v41_decode_topk_emit_gaudi2(Tensor metadata, Tensor block_table, Tensor token_request, Tensor visible, int topk, int states_per_block) -> Tensor");
+    m.def("custom_deepseek_v41_decode_topk_threshold2_gaudi2(Tensor scores, Tensor block_table, Tensor token_request, Tensor visible, int topk, int states_per_block) -> Tensor");
+    m.def("custom_deepseek_v41_decode_topk_emit2_gaudi2(Tensor metadata, Tensor block_table, Tensor token_request, Tensor visible, int topk, int states_per_block) -> Tensor");
+    m.def("custom_deepseek_v41_decode_index_gather_f32_gaudi2(Tensor cache, Tensor block_table, Tensor token_request, int width, int states_per_block) -> Tensor");
+    m.def("custom_deepseek_v41_decode_index_gather_bf16_gaudi2(Tensor cache, Tensor block_table, Tensor token_request, int width, int states_per_block) -> Tensor");
+    m.def("custom_deepseek_v41_decode_index_reduce_f32_gaudi2(Tensor part, Tensor weights, Tensor block_table, Tensor token_request, Tensor visible, int width, int states_per_block) -> Tensor");
+    m.def("custom_deepseek_v41_decode_index_reduce_bf16_gaudi2(Tensor part, Tensor weights, Tensor block_table, Tensor token_request, Tensor visible, int width, int states_per_block) -> Tensor");
 }
 TORCH_LIBRARY_IMPL(custom_op,HPU,m) {
     m.impl("custom_deepseek_v41_index_scores_gaudi2",score<false>);
@@ -207,6 +403,12 @@ TORCH_LIBRARY_IMPL(custom_op,HPU,m) {
     m.impl("custom_deepseek_v41_index_reduce_bf16_gaudi2",reduce<false>);
     m.impl("custom_deepseek_v41_decode_topk_threshold_gaudi2",decode_topk_threshold<false>);
     m.impl("custom_deepseek_v41_decode_topk_emit_gaudi2",decode_topk_emit<false>);
+    m.impl("custom_deepseek_v41_decode_topk_threshold2_gaudi2",decode_topk_threshold2<false>);
+    m.impl("custom_deepseek_v41_decode_topk_emit2_gaudi2",decode_topk_emit2<false>);
+    m.impl("custom_deepseek_v41_decode_index_gather_f32_gaudi2",decode_index_gather_f32<false>);
+    m.impl("custom_deepseek_v41_decode_index_gather_bf16_gaudi2",decode_index_gather_bf16<false>);
+    m.impl("custom_deepseek_v41_decode_index_reduce_f32_gaudi2",decode_index_reduce_f32<false>);
+    m.impl("custom_deepseek_v41_decode_index_reduce_bf16_gaudi2",decode_index_reduce_bf16<false>);
 }
 TORCH_LIBRARY_IMPL(custom_op,Meta,m) {
     m.impl("custom_deepseek_v41_index_scores_gaudi2",score<true>);
@@ -216,4 +418,10 @@ TORCH_LIBRARY_IMPL(custom_op,Meta,m) {
     m.impl("custom_deepseek_v41_index_reduce_bf16_gaudi2",reduce<true>);
     m.impl("custom_deepseek_v41_decode_topk_threshold_gaudi2",decode_topk_threshold<true>);
     m.impl("custom_deepseek_v41_decode_topk_emit_gaudi2",decode_topk_emit<true>);
+    m.impl("custom_deepseek_v41_decode_topk_threshold2_gaudi2",decode_topk_threshold2<true>);
+    m.impl("custom_deepseek_v41_decode_topk_emit2_gaudi2",decode_topk_emit2<true>);
+    m.impl("custom_deepseek_v41_decode_index_gather_f32_gaudi2",decode_index_gather_f32<true>);
+    m.impl("custom_deepseek_v41_decode_index_gather_bf16_gaudi2",decode_index_gather_bf16<true>);
+    m.impl("custom_deepseek_v41_decode_index_reduce_f32_gaudi2",decode_index_reduce_f32<true>);
+    m.impl("custom_deepseek_v41_decode_index_reduce_bf16_gaudi2",decode_index_reduce_bf16<true>);
 }
